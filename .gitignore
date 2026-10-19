@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# IDE
+.vscode/
+.idea/
+
+# Runtime / secrets
+config.json
+ofd_kkm_cache.json
+logs/
+
+# OS
+Thumbs.db
+Desktop.ini
+
+# Local state and credentials must never enter GitHub
+.env
+.env.*
+!.env.example
+runtime.json
+runtime_settings.json
+last_search.json
+results/
+*.sqlite*
+*.raw
+*.log
+*.pem
+*.key
+work/
+outputs/
+
+# Local release packages and private runtime state
+*.exe
+*.zip
+result_history.json
+update_check.json
+resources/
+build-*/
+dist-*/
