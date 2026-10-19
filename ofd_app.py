@@ -499,7 +499,7 @@ RETRY_CONCURRENCY = 24
 FINAL_RETRY_CONCURRENCY = 6
 CACHE_TTL_MINUTES = 30
 
-# Internal UI type keys retained from the original project.
+# Internal UI type keys used by filters and saved results.
 # Native YaOFD methods are selected by build_document_tasks.
 DOCUMENT_TYPES: dict[str, dict[str, str | None]] = {
     "registration": {"api": None, "label": "Регистрация"},
@@ -4638,7 +4638,7 @@ body{font-weight:400;font-synthesis:none}
 }
 
 
-/* YaOFD identity; layout and local-result interactions remain compatible with 1OFD. */
+/* YaOFD visual identity and local-result interactions. */
 .topbar{border-bottom:1px solid var(--border)}
 .brand{display:flex;align-items:center;gap:7px;color:var(--brand-navy);white-space:nowrap}
 .brand .brand-arrow{color:var(--brand-sky);font-size:25px}

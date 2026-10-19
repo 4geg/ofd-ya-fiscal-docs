@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="260" height="58" viewBox="0 0 260 58" role="img" aria-labelledby="title desc">
+  <title id="title">Программа для Первого ОФД</title><desc id="desc">Открыть отдельный репозиторий на GitHub</desc>
+  <rect x=".5" y=".5" width="259" height="57" rx="14" fill="#edf2f4" stroke="#cbd2dd"/>
+  <rect x="16" y="13" width="32" height="32" rx="10" fill="#fff"/>
+  <path d="M28 21h11v16H25V25m9-5h6v6m0-6-9 9" fill="none" stroke="#596579" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="62" y="26" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="600" fill="#2b2d42">Первый ОФД</text>
+  <text x="62" y="43" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#596579">Программа · репозиторий GitHub</text>
+</svg>
