@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ==========================================
-echo  Сборка ofd-ya-fiscal-docs v1.6.1
+echo  Сборка ofd-ya-fiscal-docs
  echo ==========================================
 
 if not exist ".venv\Scripts\python.exe" (
@@ -40,7 +40,7 @@ if not exist "assets\app.ico" (
   echo Использую существующую assets\app.ico
 )
 
-echo [5/5] Собираю EXE...
+echo [5/5] Собираю EXE v%APP_VERSION%...
 python tools\pack_resources.py
 if errorlevel 1 goto :error
 pyinstaller --noconfirm --clean --onefile --windowed --noupx ^

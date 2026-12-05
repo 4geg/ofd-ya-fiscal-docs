@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="320" height="58" viewBox="0 0 320 58" role="img" aria-labelledby="title desc">
-  <title id="title">Скачать для Windows</title><desc id="desc">EXE · версия 1.6.1 · без установки</desc>
+  <title id="title">Скачать для Windows</title><desc id="desc">EXE, последний выпуск</desc>
   <rect x=".5" y=".5" width="319" height="57" rx="14" fill="#2b2d42" stroke="#2b2d42"/>
   <rect x="16" y="13" width="32" height="32" rx="10" fill="#414459"/>
   <path d="M32 20v14m-5-5 5 5 5-5m-13 7v3h16v-3" fill="none" stroke="#edf2f4" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
   <circle cx="47" cy="14" r="4" fill="#d90429"/>
   <text x="62" y="26" font-family="Segoe UI,Arial,sans-serif" font-size="16" font-weight="600" fill="#fff">Скачать для Windows</text>
-  <text x="62" y="43" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#c5ccd7">EXE · v1.6.1 · без установки</text>
+  <text x="62" y="43" font-family="Segoe UI,Arial,sans-serif" font-size="11" fill="#c5ccd7">EXE · без установки</text>
 </svg>

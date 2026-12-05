@@ -17,6 +17,7 @@ from typing import Any
 import pystray
 import uvicorn
 from PIL import Image, ImageDraw, ImageFont
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from config_store import APP_DATA_DIR, LOG_DIR, get_runtime_settings, register_settings_listener
 from resource_bundle import ensure_resources
@@ -434,7 +435,7 @@ def start_server(port: int, reserved_socket: socket.socket) -> None:
     SERVER_STOPPED.clear()
     try:
         config = uvicorn.Config(
-            app,
+            TrustedHostMiddleware(app, allowed_hosts=[HOST, "localhost"]),
             host=HOST,
             port=port,
             log_level="warning",
