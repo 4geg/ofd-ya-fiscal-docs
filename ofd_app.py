@@ -4174,7 +4174,7 @@ body{
 }
 .brand{font-size:18px;font-weight:600;letter-spacing:.2px}
 .brand span{color:var(--blue)}
-.page{padding:20px;max-width:1680px;margin:auto}
+.page{padding:20px;max-width:1920px;margin:auto}
 .panel,.results,.stat,.statusbar,.completeness,.modal-box{
   background:var(--card);
   border-radius:var(--radius-xl);
