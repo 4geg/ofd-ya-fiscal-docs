@@ -21,13 +21,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
 import certifi
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
@@ -41,6 +42,7 @@ except ImportError:
 from ijson.common import ObjectBuilder
 
 from config_store import APP_DATA_DIR, CACHE_FILE, add_or_select_profile, delete_profile, get_active_profile, get_profile_secret, get_load_profile, get_runtime_settings, list_profiles, select_profile, set_manual_settings, LOAD_PROFILES, MANUAL_SETTING_LABELS, MANUAL_SETTING_RANGES, STORAGE_MODE_NAMES, set_runtime_setting
+from config_store import get_fn_access_exclusions
 from resource_bundle import ensure_resources
 from version import APP_NAME, VERSION, RELEASE_REPOSITORY
 
@@ -805,6 +807,7 @@ def clear_all_search_results() -> dict[str, Any]:
         SEARCH_STATE_FILE.with_suffix(".tmp").unlink(missing_ok=True)
         LAST_RESPONSE = None
         LAST_SEARCH.update(rows=[], failed_tasks=[], meta={})
+        quick_operations_for_store.cache_clear()
         LEGACY_STORE_TO_MIGRATE = None
         HISTORY_PREVIOUS_STORE_ID = None
         HISTORY_INITIALIZED = True
@@ -2801,6 +2804,11 @@ def task_label(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def excluded_fn_denial(task: dict[str, Any], exclusions: set[str]) -> bool:
+    return (task.get('error_code') == 'access_denied' and task.get('error_scope') == 'fn'
+            and task.get('candidate', {}).get('fs_number') in exclusions)
+
+
 async def execute_task_batch(
     client: httpx.AsyncClient,
     token: str,
@@ -2818,6 +2826,8 @@ async def execute_task_batch(
         raise RuntimeError("Не открыт дисковый индекс результата")
     results = store.rows()
     failed: list[dict[str, Any]] = []
+    exclusions = get_fn_access_exclusions()
+    excluded_failures = 0
     completed = 0
     succeeded = 0
     total = len(tasks)
@@ -2864,7 +2874,7 @@ async def execute_task_batch(
     set_state(stage=stage, done=0, total=total, found=0, errors=0, message="")
 
     async def worker(task: dict[str, Any]) -> None:
-        nonlocal completed, succeeded
+        nonlocal completed, succeeded, excluded_failures
         candidate = task["candidate"]
         kkm = candidate["kkm"]
 
@@ -2907,13 +2917,14 @@ async def execute_task_batch(
             failed_task['error_code'] = ('access_denied' if isinstance(error, YaAccessError)
                                          else 'invalid_token' if isinstance(error, YaAuthError) else 'request_failed')
             failed.append(failed_task)
+            excluded_failures += excluded_fn_denial(failed_task, exclusions)
         finally:
             completed += 1
             set_state(
                 done=completed,
                 total=total,
                 found=len(results),
-                errors=len(failed),
+                errors=len(failed) - excluded_failures,
             )
 
     await run_bounded_workers(tasks, worker, concurrency)
@@ -3005,6 +3016,78 @@ def make_counts(rows: Any) -> dict[str, int]:
         counts[label] = counts.get(label, 0) + 1
     return counts
 
+def summarise_query_checks(planned_queries: int, successful_queries: int,
+                           failed_tasks: list[dict[str, Any]], catalog_failed_count: int,
+                           registration_unverifiable_count: int) -> dict[str, Any]:
+    failed_count = len(failed_tasks)
+    completeness = round(successful_queries / planned_queries * 100, 2) if planned_queries else 100.0
+    catalog_complete = catalog_failed_count == 0
+    request_complete = failed_count == 0
+    registration_coverage_complete = registration_unverifiable_count == 0
+    access_groups = {}
+    for task in failed_tasks:
+        if task.get('error_code') != 'access_denied' or task.get('error_scope') != 'fn':
+            continue
+        label = task_label(task)
+        fn = label['fs_number']
+        group = access_groups.setdefault(fn, {'fs_number': fn, 'rnm': label['rnm'],
+            'error': label['error'], 'windows': []})
+        group['windows'].append({'date_from': label['date_from'], 'date_to': label['date_to'],
+                                 'types': label['types']})
+    for group in access_groups.values():
+        group['windows'].sort(key=lambda window: window['date_from'])
+
+    return {
+        "completeness": {
+            "catalog_complete": catalog_complete,
+            "catalog_failed_places": catalog_failed_count,
+            "planned_queries": planned_queries,
+            "successful_queries": successful_queries,
+            "failed_queries": failed_count,
+            "query_completeness_percent": completeness,
+            "request_complete": request_complete,
+            "registration_coverage_complete": registration_coverage_complete,
+            "all_planned_checks_complete": catalog_complete and request_complete,
+            "full_coverage": catalog_complete and request_complete and registration_coverage_complete,
+        },
+        "failed_queries": [task_label(task) for task in failed_tasks[:200]],
+        "access_denied_fn_count": len(access_groups),
+        "access_denied_query_count": sum(task.get('error_code') == 'access_denied' for task in failed_tasks),
+        "access_denied_document_query_count": sum(task.get('error_code') == 'access_denied'
+            and task.get('error_scope') != 'fn' for task in failed_tasks),
+        "access_denied_groups": list(access_groups.values())[:200],
+        "request_failure_count": sum(task.get('error_code') != 'access_denied' for task in failed_tasks),
+    }
+
+
+def result_for_ui(result: dict[str, Any], failed_tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    exclusions = get_fn_access_exclusions()
+    if not exclusions:
+        return result
+    checks = result.get('completeness') or {}
+    if checks.get('failed_queries') != len(failed_tasks):
+        return result  # A legacy snapshot without complete retry data cannot be adjusted.
+    visible = [task for task in failed_tasks if not excluded_fn_denial(task, exclusions)]
+    excluded = len(failed_tasks) - len(visible)
+    if not excluded:
+        return result
+    # Keep diagnostic failures on disk and remove exclusions from the displayed
+    # plan. They must never be added to the successful query count.
+    return {**result, **summarise_query_checks(
+        checks['planned_queries'] - excluded, checks['successful_queries'], visible,
+        checks['catalog_failed_places'], result.get('registration_unverifiable_count', 0),
+    )}
+
+
+def set_completed_search_state(payload: dict[str, Any], failures: list[dict[str, Any]], incomplete_message: str) -> None:
+    visible = result_for_ui(payload, failures)
+    checks = visible['completeness']
+    set_state(stage='Готово', done=checks['successful_queries'], total=checks['planned_queries'],
+              found=payload['total_rows'], errors=checks['failed_queries'],
+              message=('Все запланированные проверки выполнены' if checks['all_planned_checks_complete']
+                       else incomplete_message))
+
+
 def build_payload(
     *,
     organisation_name: str,
@@ -3027,28 +3110,6 @@ def build_payload(
     elapsed_seconds: float,
     query_filters: dict[str, Any],
 ) -> dict[str, Any]:
-    failed_count = len(failed_tasks)
-    completeness = (
-        round(successful_queries / planned_queries * 100, 2)
-        if planned_queries
-        else 100.0
-    )
-    catalog_complete = len(catalog_failed_places) == 0
-    request_complete = failed_count == 0
-    registration_coverage_complete = registration_unverifiable_count == 0
-    access_groups = {}
-    for task in failed_tasks:
-        if task.get('error_code') != 'access_denied' or task.get('error_scope') != 'fn':
-            continue
-        label = task_label(task)
-        fn = label['fs_number']
-        group = access_groups.setdefault(fn, {'fs_number': fn, 'rnm': label['rnm'],
-            'error': label['error'], 'windows': []})
-        group['windows'].append({'date_from': label['date_from'], 'date_to': label['date_to'],
-                                 'types': label['types']})
-    for group in access_groups.values():
-        group['windows'].sort(key=lambda window: window['date_from'])
-
     return {
         "organisation": organisation_name,
         "period": {"from": date_from_user, "to": date_to_user},
@@ -3069,25 +3130,8 @@ def build_payload(
         "paged": isinstance(rows, DiskRows),
         "large_selection": len(rows) >= 100000,
         "query_filters": query_filters,
-        "completeness": {
-            "catalog_complete": catalog_complete,
-            "catalog_failed_places": len(catalog_failed_places),
-            "planned_queries": planned_queries,
-            "successful_queries": successful_queries,
-            "failed_queries": failed_count,
-            "query_completeness_percent": completeness,
-            "request_complete": request_complete,
-            "registration_coverage_complete": registration_coverage_complete,
-            "all_planned_checks_complete": catalog_complete and request_complete,
-            "full_coverage": catalog_complete and request_complete and registration_coverage_complete,
-        },
-        "failed_queries": [task_label(task) for task in failed_tasks[:200]],
-        "access_denied_fn_count": len(access_groups),
-        "access_denied_query_count": sum(task.get('error_code') == 'access_denied' for task in failed_tasks),
-        "access_denied_document_query_count": sum(task.get('error_code') == 'access_denied'
-            and task.get('error_scope') != 'fn' for task in failed_tasks),
-        "access_denied_groups": list(access_groups.values())[:200],
-        "request_failure_count": sum(task.get('error_code') != 'access_denied' for task in failed_tasks),
+        **summarise_query_checks(planned_queries, successful_queries, failed_tasks, len(catalog_failed_places),
+                                 registration_unverifiable_count),
         "catalog_failures": [
             {
                 "retailPlaceId": item.get("place", {}).get("retailPlaceId"),
@@ -3336,26 +3380,23 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
         },
     }
 
-    set_state(
-        stage="Готово",
-        done=successful_queries,
-        total=planned_queries,
-        found=len(rows),
-        errors=len(failed_tasks),
-        message=(
-            "Все запланированные проверки выполнены"
-            if payload["completeness"]["all_planned_checks_complete"]
-            else "Есть непроверенные запросы"
-        ),
-    )
+    set_completed_search_state(payload, failed_tasks, 'Есть непроверенные запросы')
 
     return payload
+
+def retry_task_selection() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    exclusions = get_fn_access_exclusions()
+    retry, excluded = [], []
+    for task in LAST_SEARCH.get('failed_tasks') or []:
+        (excluded if excluded_fn_denial(task, exclusions) else retry).append(task)
+    return retry, excluded
+
 
 async def retry_last_failed() -> dict[str, Any]:
     profile = get_load_profile()
     SEARCH_PROFILE.set(profile)
     SEARCH_CONCURRENCY_CAP.set(profile["concurrency_cap"])
-    failed_tasks: list[dict[str, Any]] = LAST_SEARCH.get("failed_tasks") or []
+    failed_tasks, excluded = retry_task_selection()
     meta: dict[str, Any] = LAST_SEARCH.get("meta") or {}
 
     if not meta:
@@ -3408,6 +3449,7 @@ async def retry_last_failed() -> dict[str, Any]:
     base = {**meta["payload_base"]}
     successful_queries = int(base["successful_queries"]) + succeeded
     base["successful_queries"] = successful_queries
+    still_failed.extend(excluded)
     LAST_SEARCH["rows"] = combined_rows
     LAST_SEARCH["failed_tasks"] = still_failed
 
@@ -3443,18 +3485,7 @@ async def retry_last_failed() -> dict[str, Any]:
     transport['peak_parallelism'] = max(transport.get('peak_parallelism', 0), old_transport.get('peak_parallelism', 0))
     payload['api_transport'] = base['api_transport'] = transport
     LAST_SEARCH['meta'] = {**meta, 'payload_base': base}
-    set_state(
-        stage="Готово",
-        done=successful_queries,
-        total=int(base["planned_queries"]),
-        found=len(combined_rows),
-        errors=len(still_failed),
-        message=(
-            "Все запланированные проверки выполнены"
-            if payload["completeness"]["all_planned_checks_complete"]
-            else "Часть запросов всё ещё не выполнена"
-        ),
-    )
+    set_completed_search_state(payload, still_failed, 'Часть запросов всё ещё не выполнена')
 
     return payload
 
@@ -3498,11 +3529,11 @@ except (OSError, ValueError):
 
 
 def semantic_version(value: str):
-    match = re.fullmatch(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(M)?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", value.strip())
+    match = re.fullmatch(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?(M)?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", value.strip())
     if not match:
         return None
     # M is the user's modified release, newer than its numeric base version.
-    return (*tuple(int(match[i]) for i in (1, 2, 3)), int(bool(match[4]))), match[5].split(".") if match[5] else []
+    return (int(match[1]), int(match[2]), int(match[3] or 0), int(bool(match[4]))), match[5].split(".") if match[5] else []
 
 
 def version_is_newer(remote: str, current: str = VERSION) -> bool:
@@ -3595,6 +3626,249 @@ async def result_page(filters: LocalFilterRequest, request: Request) -> dict[str
             raise
         finally:
             cancelled.set()
+
+
+QUICK_REPORT_TYPES = ('registration', 'reregistration', 'close')
+QUICK_DOCUMENT_CONDITIONS = {'fd', 'fpd', 'shift'}
+
+# Tags 1101, 1205 and 1290, FNS order ЕД-7-20/662@, tables 17, 55 and 103.
+QUICK_REASON_CODES = {1: 'Замена ФН', 2: 'Смена ОФД', 3: 'Изменение реквизитов',
+                      4: 'Изменение настроек ККТ'}
+QUICK_REASON_BITS = {
+    0: 'Замена ФН', 1: 'Смена ОФД', 2: 'Изменение наименования пользователя',
+    3: 'Изменение адреса или места расчётов', 4: 'Переход из автономного режима',
+    5: 'Переход в автономный режим', 6: 'Изменение версии модели ККТ',
+    7: 'Изменение систем налогообложения', 8: 'Изменение номера автомата',
+    9: 'Отключение автоматического режима', 10: 'Включение автоматического режима',
+    11: 'Включение формирования БСО', 12: 'Отключение формирования БСО',
+    13: 'Отключение режима расчётов в интернете', 14: 'Включение режима расчётов в интернете',
+    15: 'Отключение режима платёжного агента', 16: 'Включение режима платёжного агента',
+    17: 'Отключение режима азартных игр', 18: 'Включение режима азартных игр',
+    19: 'Включение режима лотереи', 20: 'Отключение режима лотереи',
+    21: 'Изменение версии ФФД', 31: 'Иная причина по отчёту',
+}
+QUICK_USAGE_BITS = {
+    1: 'Принтер в автомате', 2: 'Только БСО', 5: 'Расчёты только в интернете',
+    6: 'Подакцизные товары', 8: 'Маркированные товары', 9: 'Расчёты за услуги',
+    10: 'Азартные игры', 11: 'Лотереи', 12: 'Ломбардная деятельность', 13: 'Страховая деятельность',
+    14: 'Торговый автомат', 15: 'Общественное питание', 16: 'Оптовая торговля с организациями и ИП',
+}
+QUICK_TAX_BITS = {
+    0: 'ОСН', 1: 'УСН «Доходы»', 2: 'УСН «Доходы минус расходы»',
+    3: 'ЕНВД', 4: 'ЕСХН', 5: 'ПСН',
+}
+# Series are suggestions, not the result of checking an individual drive with FNS.
+QUICK_FN_SERIES = {
+    '73844408': 'ФН-1.2 исполнение Ав15-4', '73844409': 'ФН-1.2 исполнение Ав15-4',
+    '73804407': 'ФН-1.2 исполнение Ин15-4', '73804409': 'ФН-1.2 исполнение Ин15-4',
+    '73854408': 'ФН-1.2 исполнение Ав36-4', '73814407': 'ФН-1.2 исполнение Ин36-4',
+    '73814408': 'ФН-1.2 исполнение Ин36-4', '73864408': 'ФН-1.2 исполнение Пр15-4',
+    '73824409': 'ФН-1.2 исполнение Эв15-4',
+}
+
+
+def quick_native_value(native: dict[str, Any], *keys: str) -> Any:
+    return next((native[key] for key in keys if native.get(key) not in (None, '')), None)
+
+
+def quick_native_int(value: Any) -> int | None:
+    if type(value) is int and 0 <= value < 2 ** 32:
+        return value
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{1,10}', value):
+        return quick_native_int(int(value))
+    return None
+
+
+def quick_mask_labels(mask: int, labels: dict[int, str]) -> list[str]:
+    return [labels.get(bit, f'Бит {bit}') for bit in range(32) if mask & (1 << bit)]
+
+
+def quick_report_data(row: dict[str, Any], fiscal: dict[str, Any], rid: int) -> dict[str, Any]:
+    def field(*keys: str) -> str:
+        value = quick_native_value(fiscal, *keys)
+        return str(value).strip() if type(value) in (str, int) else ''
+
+    fn = field('fiscalDriveNumber', '1041') or str(row.get('fs_number') or '')
+    rnm = ''.join(str(row.get('kkm_reg_id') or '').split())
+    ffd = field('fiscalDocumentFormatVer', '1209')
+    model = field('fiscalDriveModel', 'fiscalDriveModelName', 'fnModel', 'fnModelName')
+    if model and not re.search(r'[А-Яа-яA-Za-z]', model):
+        model = ''
+    match = re.search(r'«([^«»]*ФН[^«»]*)»', model)
+    if match:
+        model = match.group(1)
+    model_source = 'В отчёте' if model else ''
+    if not model and re.fullmatch(r'[0-9]{16}', fn):
+        model = QUICK_FN_SERIES.get(fn[:8], '')
+        if model:
+            model_source = 'Подсказка по серии. Сверьте с паспортом ФН.'
+
+    mask = quick_native_int(quick_native_value(fiscal, 'correctionKktReasonCode', '1205'))
+    legacy = quick_native_value(fiscal, 'correctionReasonCode', '1101')
+    codes = legacy if isinstance(legacy, list) else [legacy]
+    reasons = quick_mask_labels(mask, QUICK_REASON_BITS) if mask else list(dict.fromkeys(
+        QUICK_REASON_CODES[code] for value in codes if (code := quick_native_int(value)) in QUICK_REASON_CODES
+    ))
+    usage = quick_native_int(quick_native_value(fiscal, 'usageConditionSigns', '1290'))
+    taxation = quick_native_int(quick_native_value(fiscal, 'taxationType', '1062'))
+    flags = {}
+    if usage is not None:
+        flags.update({label: bool(usage & (1 << bit)) for bit, label in QUICK_USAGE_BITS.items()})
+        flags.update({label: True for label in quick_mask_labels(usage, QUICK_USAGE_BITS) if label not in flags})
+    for key, tag, label in (
+        ('autoMode', '1001', 'Автоматический режим'), ('offlineMode', '1002', 'Автономный режим'),
+        ('encryptionSign', '1056', 'Шифрование'), ('internetSign', '1108', 'Расчёты только в интернете'),
+        ('serviceSign', '1109', 'Расчёты за услуги'), ('bsoSign', '1110', 'Только БСО'),
+        ('lotterySign', '1126', 'Лотереи'), ('gamblingSign', '1193', 'Азартные игры'),
+        ('excisableSign', '1207', 'Подакцизные товары'), ('printInMachineSign', '1221', 'Принтер в автомате'),
+        ('paymentAgentSign', '1057', 'Платёжный агент'),
+    ):
+        value = quick_native_value(fiscal, key, tag)
+        if value in (0, 1, '0', '1'):
+            flags[label] = value in (1, '1')
+    day, _, clock = str(row.get('date') or '').partition(' ')
+    return {
+        'rid': rid, 'kind': row['document_key'], 'sort': str(row.get('date_sort') or ''),
+        'date': day, 'time': clock[:5],
+        'fd': field('fiscalDocumentNumber', '1040') or str(row.get('fd') or ''),
+        'fpd': field('fiscalSign', '1077') or str(row.get('fpd') or ''),
+        'fn': fn, 'model': model, 'model_source': model_source,
+        'rnm': rnm,
+        'serial': str(row.get('kkm_factory_number') or ''),
+        'kkt_model': field('kktModelName', 'kktModel'),
+        'name': str(row.get('kkm_internal_name') or ''),
+        'inn': field('userInn', '1018'), 'user': field('user', '1048'),
+        'address': field('retailPlaceAddress', 'retailAddress', '1009'),
+        'place': field('retailPlace', '1187'), 'ofd': field('ofdName', '1046'),
+        'ofd_inn': field('ofdInn', '1017'), 'machine': field('machineNumber', '1036'),
+        'ffd': {'1': '1.0', '2': '1.05', '3': '1.1', '4': '1.2'}.get(ffd, ffd),
+        'kkt_version': field('kktVersion', '1188'),
+        'taxation': ', '.join(quick_mask_labels(taxation, QUICK_TAX_BITS)) if taxation else '',
+        'flags': flags, 'reasons': reasons,
+    }
+
+
+def quick_registration_operations(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_kkt: dict[tuple, list[dict[str, Any]]] = {}
+    for report in reports:
+        # RНМ is the shared fiscal identifier. A serial on its own may collide
+        # across models, so do not pair unrelated documents on it.
+        rnm = report['rnm']
+        identity = ('rnm', rnm) if re.fullmatch(r'[0-9]{16}', rnm) and rnm != '0' * 16 else ('unlinked', report['rid'])
+        by_kkt.setdefault(identity, []).append(report)
+
+    operations = []
+    for group in by_kkt.values():
+        previous = None
+        pending_close = []
+        paired = set()
+        for report in sorted(group, key=lambda item: (item['sort'], item['kind'] != 'close', item['rid'])):
+            kind = report['kind']
+            if kind == 'close':
+                pending_close.append(report)
+                continue
+            reasons = list(report['reasons'])
+            notes = []
+            closure = None
+            if kind == 'registration':
+                title = 'Регистрация ККТ'
+            else:
+                # A replacement is the first document on a different drive.
+                # Use only an earlier close from the same registration number
+                # since the preceding registration/change in this selection.
+                candidates = [close for close in pending_close
+                    if report['fn'] and close['fn'] and close['fn'] != report['fn']
+                    and close['sort'] and report['sort'] and close['sort'] <= report['sort']
+                    and (not previous or not previous['fn'] or close['fn'] == previous['fn'])
+                    and (not close['inn'] or not report['inn'] or close['inn'] == report['inn'])]
+                previous_fn_changed = bool(previous and previous['fn'] and report['fn']
+                                           and previous['fn'] != report['fn'])
+                explicit_replacement = 'Замена ФН' in reasons
+                inferred_replacement = not reasons and report['fd'] == '1' and (
+                    len(candidates) == 1 or previous_fn_changed)
+                if explicit_replacement or inferred_replacement:
+                    title = 'Замена ФН' if explicit_replacement else 'Возможная замена ФН'
+                    if inferred_replacement:
+                        notes.append('Проверьте причину по отчёту ККТ. Это первый ФД на другом накопителе.')
+                    if len(candidates) == 1:
+                        closure = candidates[0]
+                        paired.add(closure['rid'])
+                    elif candidates:
+                        notes.append('Найдено несколько отчётов о закрытии ФН. Сверьте нужный отчёт вручную.')
+                    else:
+                        notes.append('В выборке нет отчёта о закрытии прежнего ФН. Отметку о неисправности в ФНС проверьте отдельно.')
+                else:
+                    changed = []
+                    if previous and previous['fn'] == report['fn'] and report['sort'] > previous['sort']:
+                        for key, label in (('address', 'Изменился адрес расчётов'), ('place', 'Изменилось место расчётов')):
+                            old, new = previous[key], report[key]
+                            if old and new and ' '.join(old.casefold().split()) != ' '.join(new.casefold().split()):
+                                changed.append(label)
+                    if changed:
+                        notes.append('Сравнение с предыдущим отчётом по этому ФН. ' + '. '.join(changed) + '.')
+                    title = reasons[0] if reasons else ('Возможная смена адреса или места' if changed else 'Уточнить причину перерегистрации')
+                    if not reasons and not changed:
+                        notes.append('Причину нельзя определить по этой выборке. Сверьте адрес, место расчётов и признаки применения ККТ с карточкой в ФНС.')
+            operations.append({'report': report, 'close': closure, 'title': title,
+                               'reasons': reasons, 'notes': notes})
+            previous = report
+            pending_close.clear()
+        for report in group:
+            if report['kind'] == 'close' and report['rid'] not in paired:
+                operations.append({
+                    'report': report, 'close': None, 'title': 'Закрытие ФН',
+                    'reasons': [], 'notes': ['Есть отчёт о закрытии ФН. Проверьте, есть ли отдельный отчёт об изменении параметров регистрации. По одному закрытию нельзя определить действие в ФНС.'],
+                })
+    return sorted(operations, key=lambda item: (item['report']['sort'], item['report']['rid']), reverse=True)
+
+
+@lru_cache(maxsize=1)
+def quick_operations_for_store(store_id: str) -> list[dict[str, Any]]:
+    rows = DiskRows(store_id)
+    reports = []
+    with closing(rows.connect()) as connection:
+        legacy = 'raw' in {row[1] for row in connection.execute('PRAGMA table_info(documents)')}
+        columns = 'compact,raw' if legacy else 'compact,raw_file,raw_offset,raw_size'
+        records = connection.execute(
+            f'SELECT {columns},rid FROM documents WHERE document_key IN (?,?,?)',
+            QUICK_REPORT_TYPES,
+        )
+        for *record, rid in records:
+            raw = export_raw_document(record, legacy)
+            compact = json.loads(record[0])
+            fiscal = ya_fiscal_document(raw)
+            reports.append(quick_report_data(compact, fiscal, rid))
+    return quick_registration_operations(reports)
+
+
+@app.get('/api/quick-rereg')
+async def quick_reregistration(
+    store_id: str = Query(pattern=r'^[0-9a-f]{32}$'),
+    page: int = Query(default=1, ge=1),
+    term: str = Query(default='', max_length=400),
+) -> dict[str, Any]:
+    async with LOCAL_PAGE_LOCK:
+        if not LAST_RESPONSE or LAST_RESPONSE.get('store_id') != store_id:
+            raise HTTPException(404, 'Результат уже заменён. Восстановите последний поиск.')
+        try:
+            operations = await asyncio.to_thread(quick_operations_for_store, store_id)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            raise HTTPException(409, 'Не удалось прочитать отчёты из сохранённой выборки.') from error
+        if not LAST_RESPONSE or LAST_RESPONSE.get('store_id') != store_id:
+            quick_operations_for_store.cache_clear()
+            raise HTTPException(404, 'Результат уже заменён. Восстановите последний поиск.')
+    found = operations
+    needle = clean_text(term)
+    if needle:
+        found = [item for item in operations if needle in ' '.join(
+            [item['title']] + [item['report'][key] for key in ('name', 'rnm', 'serial', 'fn', 'address', 'place')]
+            + [item['close']['fn'] if item['close'] else '']
+        ).casefold()]
+    page_size = 50
+    page = min(page, max(1, (len(found) + page_size - 1) // page_size))
+    start = (page - 1) * page_size
+    return {'operations': found[start:start + page_size], 'page': page, 'page_size': page_size,
+            'total': len(found), 'total_operations': len(operations)}
 
 
 @app.get("/api/document")
@@ -3897,7 +4171,8 @@ async def session() -> dict[str, Any]:
     return {
         "status": dict(STATE),
         "request": ACTIVE_REQUEST,
-        "result": LAST_RESPONSE,
+        "result": (result_for_ui(LAST_RESPONSE, LAST_SEARCH.get('failed_tasks') or [])
+                   if LAST_RESPONSE is not None else None),
         "load_profile": get_load_profile(),
     }
 
@@ -4002,6 +4277,15 @@ async def search(request: SearchRequest) -> dict[str, Any]:
     return {"started": True, "message": "Запрос запущен"}
 
 
+@app.post('/api/quick-rereg/search')
+async def quick_reregistration_search(request: SearchRequest) -> dict[str, Any]:
+    return await search(request.model_copy(update={
+        'document_types': list(QUICK_REPORT_TYPES), 'irkkt_statuses': [],
+        'shift_num': '', 'load_fns_data': False,
+        'query_conditions': [c for c in request.query_conditions if c.type not in QUICK_DOCUMENT_CONDITIONS],
+    }))
+
+
 @app.post("/api/stop-search")
 async def stop_search() -> dict[str, Any]:
     task = ACTIVE_SEARCH_TASK
@@ -4063,7 +4347,8 @@ async def retry_failed() -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="Другой запрос уже выполняется")
     if not (LAST_SEARCH.get("meta") or {}):
         raise HTTPException(status_code=400, detail="Сначала выполни обычный запрос")
-    if not (LAST_SEARCH.get("failed_tasks") or []):
+    failed_tasks, _ = retry_task_selection()
+    if not failed_tasks:
         raise HTTPException(status_code=400, detail="Неудачных запросов для повторения нет")
 
     ACTIVE_REQUEST = dict((LAST_SEARCH.get("meta") or {}).get("request") or {})
@@ -4769,13 +5054,87 @@ input[type=checkbox],input[type=radio]{accent-color:var(--blue)}
   .key-add-grid>.btn{width:100%;white-space:normal;height:auto;min-height:44px;padding:8px 12px}
   .key-row{flex-wrap:wrap}
 }
+.quick-mode [data-standard],.quick-mode .reset-group,.quick-mode .summary,
+.quick-mode #typeSummary,.quick-mode #memoryWarning,.quick-mode #catalogRetryBtn{display:none!important}
+.quick-mode #completeness.ok{display:none}
+#quickModeBtn{min-height:38px;white-space:nowrap;box-shadow:none}
+#quickModeBtn[aria-pressed=true]{background:var(--blue);color:var(--card)}
+.quick-form,.quick-results{padding:20px}
+.quick-form h1,.quick-results h2,.quick-card h3{margin:0;color:var(--text);line-height:1.25}
+.quick-form h1{font-size:21px}
+.quick-results h2{font-size:17px}
+.quick-form p,.quick-meta{margin:6px 0 0;color:var(--muted)}
+.quick-fields{display:grid;grid-template-columns:repeat(2,minmax(125px,165px)) minmax(0,1fr) auto;gap:12px;align-items:end;margin-top:12px}
+.quick-smart-field .token-input{flex:1;min-width:105px}
+.quick-filter-tools{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:flex-start;margin-top:12px}
+.quick-more{flex:1}
+.quick-more summary{width:fit-content;color:var(--blue);cursor:pointer;padding:8px 0}
+.quick-more-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 12px}
+.quick-results-head,.quick-pager{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}
+.quick-results-head .input{width:min(340px,100%);height:40px}
+.quick-list{display:grid;margin-top:12px}
+.quick-operation{font:inherit;text-align:start;border:0;border-top:1px solid var(--border);padding:12px 8px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr) minmax(0,178px);gap:8px 16px;align-items:center;color:var(--text);background:var(--card);cursor:pointer}
+.quick-operation:last-child{border-bottom:1px solid var(--border)}
+.quick-operation:hover{background:var(--blue-pale)}
+.quick-operation:focus-visible{outline-offset:-2px}
+.quick-operation span{min-width:0;overflow-wrap:anywhere}
+.quick-operation small{display:block;color:var(--muted);margin-top:4px;line-height:1.4}
+.quick-operation-date{text-align:end;font-variant-numeric:tabular-nums}
+.quick-pager{justify-content:flex-end;margin-top:12px}
+.quick-pager[hidden]{display:none}
+#quickCardModal .modal-box{width:800px}
+.quick-card{display:grid;gap:14px}
+.quick-card h3{font-size:16px;margin-bottom:10px}
+.quick-block{padding:14px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg)}
+.quick-card-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.quick-value{text-align:start;min-width:0;overflow-wrap:anywhere;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--card);color:var(--text);font:inherit}
+button.quick-value{cursor:pointer}
+button.quick-value:hover{background:var(--blue-pale)}
+.quick-value small{display:block;color:var(--muted);margin-bottom:3px}
+.quick-note{margin:0;padding:10px 12px;background:var(--amber-soft);color:var(--amber);border-radius:var(--radius-sm)}
+.quick-flag-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px;list-style:none;padding:0;margin:0}
+.quick-flag-list li{display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--border);padding-top:4px}
+.quick-raw{margin:0}
+.quick-raw .raw-content{padding:0 12px 12px}
+@media(max-width:880px){
+  .quick-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .quick-smart-field,.quick-fields button[type=submit]{grid-column:1/-1}
+}
+@media(max-width:560px){
+  .quick-form,.quick-results{padding:12px}
+  .quick-more-grid,.quick-card-grid,.quick-flag-list{grid-template-columns:minmax(0,1fr)}
+  .quick-operation{grid-template-columns:minmax(0,1fr) auto}
+  .quick-operation-action{grid-row:2;grid-column:1/-1}
+}
 </style>
 </head>
 <body>
-<div class="topbar"><div class="brand" aria-label="ОФД-Я — Фискальные документы">ОФД<span class="brand-arrow" aria-hidden="true">›</span><span class="brand-ya">Я</span><span class="brand-title">Фискальные документы</span></div><div class="topbar-actions"><a id="versionBtn" class="version-chip version-button ui-tooltip" href="__RELEASE_LINK__" target="_blank" rel="noopener" data-tip="Релизы ЯОФД / документация API">v__APP_VERSION__<span id="versionAlert" class="version-alert" style="display:none">!</span></a><div class="reset-group"><span class="reset-caption">Сброс</span><div class="reset-control" role="group" aria-label="Сброс фильтров и результата"><button id="resetAllFiltersBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры" aria-label="Сбросить фильтры"><span class="reset-arrow" aria-hidden="true">↻</span>Фильтры</button><button id="resetEverythingBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры и результат" aria-label="Сбросить фильтры и результат"><span class="reset-arrow" aria-hidden="true">↻</span>Всё</button><button id="resetLoadedResultBtn" class="ui-tooltip" type="button" data-tip="Сбросить результат" aria-label="Сбросить результат"><span class="reset-arrow" aria-hidden="true">↻</span>Результат</button></div></div><button id="settingsBtn" class="api-key-btn settings-button" type="button" aria-label="Открыть настройки"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9 3 1-1h4l1 1 .5 2 2 1 2-.5 2 3-.5 2-1.5 1v2l1.5 1 .5 2-2 3-2-.5-2 1-.5 2-1 1h-4l-1-1-.5-2-2-1-2 .5-2-3 .5-2L4 14v-2l-1.5-1L2 9l2-3 2 .5 2-1L9 3Z"/><circle cx="12" cy="12" r="3"/></svg>Настройки</button><button id="apiKeyBtn" class="api-key-btn">API-токен</button></div></div>
+<div class="topbar"><div class="brand" aria-label="ОФД-Я — Фискальные документы">ОФД<span class="brand-arrow" aria-hidden="true">›</span><span class="brand-ya">Я</span><span class="brand-title">Фискальные документы</span></div><div class="topbar-actions"><a id="versionBtn" class="version-chip version-button ui-tooltip" href="__RELEASE_LINK__" target="_blank" rel="noopener" data-tip="Релизы ЯОФД / документация API">v__APP_VERSION__<span id="versionAlert" class="version-alert" style="display:none">!</span></a><button type="button" class="btn mini" id="quickModeBtn" aria-label="Быстрый перерег" aria-pressed="false">Быстрый перерег</button><div class="reset-group"><span class="reset-caption">Сброс</span><div class="reset-control" role="group" aria-label="Сброс фильтров и результата"><button id="resetAllFiltersBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры" aria-label="Сбросить фильтры"><span class="reset-arrow" aria-hidden="true">↻</span>Фильтры</button><button id="resetEverythingBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры и результат" aria-label="Сбросить фильтры и результат"><span class="reset-arrow" aria-hidden="true">↻</span>Всё</button><button id="resetLoadedResultBtn" class="ui-tooltip" type="button" data-tip="Сбросить результат" aria-label="Сбросить результат"><span class="reset-arrow" aria-hidden="true">↻</span>Результат</button></div></div><button id="settingsBtn" class="api-key-btn settings-button" type="button" aria-label="Открыть настройки"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9 3 1-1h4l1 1 .5 2 2 1 2-.5 2 3-.5 2-1.5 1v2l1.5 1 .5 2-2 3-2-.5-2 1-.5 2-1 1h-4l-1-1-.5-2-2-1-2 .5-2-3 .5-2L4 14v-2l-1.5-1L2 9l2-3 2 .5 2-1L9 3Z"/><circle cx="12" cy="12" r="3"/></svg>Настройки</button><button id="apiKeyBtn" class="api-key-btn">API-токен</button></div></div>
 <div class="page">
 
-  <section class="panel" id="apiPanel">
+  <form id="quickSearchForm" class="panel quick-form" hidden>
+    <h1 id="quickHeading" tabindex="-1">Быстрый перерег</h1>
+    <p>Отчёты о регистрации, изменении параметров регистрации и закрытии ФН.</p>
+    <div class="quick-fields">
+      <div class="field"><label for="quickFrom">Период с</label><input id="quickFrom" class="input" type="date" required></div>
+      <div class="field"><label for="quickTo">Период по</label><input id="quickTo" class="input" type="date" required></div>
+      <div class="field quick-smart-field"><label for="quickTokenInput">РНМ, ЗН ККТ или ФН, название, адрес</label><div class="tokenbox"><div id="quickTokens" class="token-list"></div><input id="quickTokenInput" class="token-input" placeholder="Несколько значений через «;»"><button type="button" class="token-add" id="quickTokenAdd" aria-label="Добавить условие">+</button></div></div>
+      <button id="quickSubmit" class="btn primary" type="submit">Запросить отчёты</button>
+    </div>
+    <div class="quick-filter-tools">
+      <details class="quick-more"><summary>Подробный поиск по ККТ</summary><div class="quick-more-grid">
+        <div class="field"><label for="quickRnm">РНМ</label><input id="quickRnm" class="input" inputmode="numeric"></div>
+        <div class="field"><label for="quickKkt">ЗН ККТ</label><input id="quickKkt" class="input"></div>
+        <div class="field"><label for="quickFn">ЗН ФН</label><input id="quickFn" class="input" inputmode="numeric"></div>
+        <div class="field"><label for="quickName">Имя в ОФД</label><input id="quickName" class="input"></div>
+        <div class="field"><label for="quickPlace">Место расчётов</label><input id="quickPlace" class="input"></div>
+        <div class="field"><label for="quickAddress">Адрес</label><input id="quickAddress" class="input"></div>
+      </div></details>
+      <button type="button" class="btn mini" data-csv-target="quick">Умный CSV-фильтр</button>
+    </div>
+  </form>
+
+  <section class="panel" id="apiPanel" data-standard>
     <div class="panel-main">
       <div class="panel-name"><b>Настройки запроса по API</b></div>
       <div class="field"><label for="dateFrom">Период с</label><input id="dateFrom" type="date" class="input"></div>
@@ -4844,7 +5203,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--blue)}
   </div>
   <div id="typeSummary" class="type-summary"></div>
 
-  <section class="panel" id="resultPanel">
+  <section class="panel" id="resultPanel" data-standard>
     <div class="panel-main">
       <div class="panel-name"><b>Поиск и фильтры по результатам запроса</b></div>
       <div class="field"><label for="rDateFrom">Период с</label><input id="rDateFrom" type="date" class="input"></div>
@@ -4884,7 +5243,15 @@ input[type=checkbox],input[type=radio]{accent-color:var(--blue)}
     </div>
   </section>
 
-  <div class="results">
+  <section id="quickResults" class="panel quick-results" aria-labelledby="quickResultsHeading" hidden>
+    <div class="quick-results-head">
+      <div><h2 id="quickResultsHeading">Операции по ККТ</h2><p id="quickResultMeta" class="quick-meta" role="status"></p></div>
+      <input id="quickLocalSearch" class="input" type="search" aria-label="Поиск по найденным операциям" placeholder="Поиск по найденным операциям" maxlength="400">
+    </div>
+    <div id="quickList" class="quick-list"></div>
+    <div id="quickPager" class="quick-pager" hidden><button id="quickPrev" class="btn mini" type="button">Назад</button><span id="quickPage"></span><button id="quickNext" class="btn mini" type="button">Далее</button></div>
+  </section>
+  <div class="results" data-standard>
     <div class="table-meta"><span id="tableInfo">Документов нет</span><div class="export-actions"><button id="csvBtn" class="export-btn" type="button"><span>CSV</span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v9"></path><path d="m6.5 8.5 3.5 3.5 3.5-3.5"></path><path d="M4 15.5h12"></path></svg></button><button id="jsonBtn" class="export-btn" type="button"><span>JSON</span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v9"></path><path d="m6.5 8.5 3.5 3.5 3.5-3.5"></path><path d="M4 15.5h12"></path></svg></button></div></div>
     <div class="table-wrap"><table><thead><tr>
       <th data-sort="date_sort">Дата и время ФД</th><th data-sort="kkm_internal_name">Внутреннее имя в ОФД</th><th data-sort="kkm_reg_id">РНМ</th><th data-sort="type">Тип ФД</th><th data-sort="shift">Смена</th><th data-sort="fd">ФД</th><th data-sort="amount">Сумма, ₽</th><th data-sort="fpd">ФПД</th><th data-sort="fs_number">ЗН ФН</th><th data-sort="kkm_factory_number">ЗН ККТ</th><th data-sort="fns_flc_status">Статус ФНС</th><th data-sort="inserted_at_sort">Поступил в ОФД</th><th data-sort="address">Адрес</th>
@@ -4930,6 +5297,12 @@ input[type=checkbox],input[type=radio]{accent-color:var(--blue)}
 <div class="csv-controls"><input id="csvFile" type="file" accept=".csv,text/csv"><button id="csvApplyBtn" class="btn primary" type="button" disabled>Добавить условия</button></div>
 <div id="csvReport" class="csv-report" role="status">Выбери CSV-файл. Импорт не запускает запрос к ОФД.</div>
 </div></div></div>
+<div id="quickCardModal" class="modal">
+  <div class="modal-box">
+    <div class="modal-title"><b id="quickCardTitle"></b><button type="button" class="close-x" data-close="quickCardModal" aria-label="Закрыть">×</button></div>
+    <div class="modal-body"><div id="quickCardBody" class="quick-card"></div></div>
+  </div>
+</div>
 <script>
 const $=id=>document.getElementById(id);
 const TYPE_LABELS={registration:'Регистрация',reregistration:'Перерегистрация',close:'Закрытие ФН',ticket:'Кассовый чек',open_shift:'Открытие смены',close_shift:'Закрытие смены',receipt_correction:'Чек коррекции',bso:'БСО',bso_correction:'БСО коррекции'};
@@ -5087,7 +5460,18 @@ async function readCsvFile(){
 }
 function importCsvConditions(){
   const target=csvTargetPanel;
-  if(!['api','result'].includes(target)||!csvPreview?.conditions.length){showCsvReport('Открой CSV-фильтр нужной панели и выбери корректный файл.');return}
+  if(!['api','result','quick'].includes(target)||!csvPreview?.conditions.length){showCsvReport('Открой CSV-фильтр нужной панели и выбери корректный файл.');return}
+  if(target==='quick'&&csvPreview.conditions.some(c=>DOCUMENT_QUERY_TYPES.has(c.type))){
+    showCsvReport('Для поиска отчётов используйте условия по ККТ. Уберите из CSV колонки условий ФД, ФПД или смены.');return;
+  }
+  if(target==='quick'){
+    const seen=new Set(quickConditions.map(conditionIdentity));
+    for(const c of csvPreview.conditions){
+      const id=conditionIdentity(c);
+      if(!seen.has(id)){quickConditions.push(c);seen.add(id)}
+    }
+    renderQuickTokens();closeModal('csvImportModal');return;
+  }
   const destination=target==='api'?apiConditions:resultConditions,seen=new Set(destination.map(conditionIdentity));let added=0,duplicates=csvPreview.duplicates;
   for(const c of csvPreview.conditions){const id=conditionIdentity(c);if(seen.has(id)){duplicates++;continue}destination.push({...c});seen.add(id);added++}
   renderTokens(target);
@@ -5190,7 +5574,7 @@ function showSearchError(message){
   $('searchErrorText').textContent=inventory?'ЯОФД не вернул полный список фискальных накопителей. Документы не запрашивались. Можно повторить запрос или указать полный ФН в расширенных настройках. Ранее загруженные результаты сохранены.':'Повторите запрос после устранения ошибки. Ранее загруженные результаты сохранены.';
   $('searchErrorDetails').textContent=text;$('searchError').hidden=false;
 }
-function setBusyUi(busy){$('repeatSearchError').disabled=busy;$('searchBtn').disabled=busy;$('retryBtn').disabled=busy;$('stopSearchBtn').disabled=!busy;$('statusbar').classList.toggle('running',busy);if(busy)$('statusbar').classList.add('show')}
+function setBusyUi(busy){$('quickSubmit').disabled=busy;$('repeatSearchError').disabled=busy;$('searchBtn').disabled=busy;$('retryBtn').disabled=busy;$('stopSearchBtn').disabled=!busy;$('statusbar').classList.toggle('running',busy);if(busy)$('statusbar').classList.add('show')}
 async function fetchSession(){
   const res=await fetch('/api/session',{cache:'no-store'});if(!res.ok)throw new Error('Не удалось получить состояние запроса');
   const data=await res.json();applyHistoryRevision(data.status?.history_revision);pageRowLimit=data.load_profile?.page_rows||1000;
@@ -5273,7 +5657,7 @@ function updateCompleteness(data){
   details.style.display=f.failed||f.catalog?'inline-block':'none';
   retry.title=f.permissionOnly?'Повторите после проверки или изменения прав в ЯОФД. Повтор сам по себе не предоставляет доступ.':'Повторить только неудачные проверки';
 }
-function acceptResponse(data,resetLocal=false){if(resultHidden)return;if(lastResponse?.store_id!==data.store_id)lastViewedDocument=null;lastResponse=data;totalRows=data.total_rows??data.rows?.length??0;allRows=[];filteredRows=[];filteredCount=0;filteredTypeCounts={};$('memoryWarning').style.display=data.large_selection?'block':'none';if(resetLocal){if(data.query_filters)applyRequestToUi(data.query_filters);resultTerms=[];resultConditions=[];renderTokens('result');$('rDateFrom').value=data.period?.from||$('dateFrom').value;$('rDateTo').value=data.period?.to||$('dateTo').value;$('rTimeFrom').value=$('timeFrom').value||'00:00';$('rTimeTo').value=$('timeTo').value||'23:59';['rRnm','rKkt','rFn','rFd','rFpd','rShift','rInternal','rRetail','rAddress','rStatus'].forEach(id=>$(id).value='');document.querySelectorAll('.resultDocType').forEach(x=>x.checked=true)}updateCompleteness(data);applyClientFilters();openRequestedDetail()}
+function acceptResponse(data,resetLocal=false){if(resultHidden)return;if(lastResponse?.store_id!==data.store_id)lastViewedDocument=null;lastResponse=data;totalRows=data.total_rows??data.rows?.length??0;allRows=[];filteredRows=[];filteredCount=0;filteredTypeCounts={};$('memoryWarning').style.display=data.large_selection?'block':'none';if(resetLocal){if(data.query_filters)applyRequestToUi(data.query_filters);resultTerms=[];resultConditions=[];renderTokens('result');$('rDateFrom').value=data.period?.from||$('dateFrom').value;$('rDateTo').value=data.period?.to||$('dateTo').value;$('rTimeFrom').value=$('timeFrom').value||'00:00';$('rTimeTo').value=$('timeTo').value||'23:59';['rRnm','rKkt','rFn','rFd','rFpd','rShift','rInternal','rRetail','rAddress','rStatus'].forEach(id=>$(id).value='');document.querySelectorAll('.resultDocType').forEach(x=>x.checked=true)}updateCompleteness(data);applyClientFilters();refreshQuickResult();openRequestedDetail()}
 function rowSearchValues(r){return[r.date,r.inserted_at,r.type,r.raw_type,r.kkm_internal_name,r.kkm_reg_id,r.kkm_factory_number,r.fs_number,r.fd,r.fpd,r.shift,r.amount,r.fns_flc_status,r.fns_status,r.fns_description,r.retail_place,r.address].map(lc)}
 function rowMatchesTerms(r){if(!resultTerms.length&&!resultConditions.length)return true;const values=rowSearchValues(r);return resultTerms.some(term=>values.some(v=>v.includes(lc(term))))||resultConditions.some(c=>typedConditionMatches(r[CONDITION_ROW_FIELDS[c.type]],c))}
 function resultPeriodBounds(){const d1=$('rDateFrom').value,d2=$('rDateTo').value,t1=$('rTimeFrom').value||'00:00',t2=$('rTimeTo').value||'23:59';return{from:d1?`${d1}T${t1}:00`:'',to:d2?`${d2}T${t2}:59`:''}}
@@ -5573,11 +5957,11 @@ function resetAllFilters(){
 function resetLoadedResult(){
   resultResetEpoch++;setResultHidden(true);lastViewedDocument=null;
   localPageGeneration++;localPageController?.abort();localPageController=null;lastResponse=null;allRows=[];filteredRows=[];totalRows=0;filteredCount=0;filteredTypeCounts={};currentPage=1;$('applyResultBtn').disabled=false;$('memoryWarning').style.display='none';
-  closeModal('detailsModal');closeModal('failuresModal');
+  closeModal('detailsModal');closeModal('failuresModal');closeModal('quickCardModal');
   $('failureList').innerHTML='';$('failureSummary').textContent='';
   $('completeness').className='completeness';$('completeTitle').textContent='';$('completeSub').textContent='';
   ['failedDetailsBtn','catalogRetryBtn','retryBtn'].forEach(id=>$(id).style.display='none');
-  render();updateStats();updateResultSummary();
+  render();updateStats();updateResultSummary();refreshQuickResult();
 }
 let historyRevision=null,historySyncRunning=false;
 function applyHistoryRevision(revision){
@@ -5598,9 +5982,9 @@ setInterval(async()=>{
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&lastResponse)pollStatus()});
 function resetEverything(){if(!confirm('Сбросить фильтры и результат?'))return;resetAllFilters();resetLoadedResult()}
 function openCsvFilter(target){
-  if(!['api','result'].includes(target))return;
+  if(!['api','result','quick'].includes(target))return;
   csvReadGeneration++;csvPreview=null;csvTargetPanel=target;$('csvFile').value='';
-  $('csvDestination').textContent=target==='api'?'Условия будут добавлены в фильтр запроса к API.':'Условия будут добавлены в фильтр по найденному.';
+  $('csvDestination').textContent=target==='quick'?'Условия будут добавлены в поиск отчётов по ККТ.':target==='api'?'Условия будут добавлены в фильтр запроса к API.':'Условия будут добавлены в фильтр по найденному.';
   showCsvReport('Выбери CSV-файл. Импорт не запускает запрос к ОФД.');
   refreshCsvApply();openModal('csvImportModal');
 }
@@ -5620,7 +6004,7 @@ document.querySelectorAll('[data-csv-target]').forEach(button=>button.onclick=()
 $('resetAllFiltersBtn').onclick=resetAllFilters;$('resetEverythingBtn').onclick=resetEverything;$('resetLoadedResultBtn').onclick=resetLoadedResult;$('restoreLastResultBtn').onclick=restoreLastResult;
 $('csvFile').onchange=readCsvFile;$('csvApplyBtn').onclick=importCsvConditions;
 $('detailsModal').addEventListener('keydown',e=>{const target=e.target.closest('[data-copy-index]');if(target&&(e.key==='Enter'||e.key===' ')){e.preventDefault();target.click()}});
-$('stopSearchBtn').onclick=stopSearch;$('detailsModal').addEventListener('click',async e=>{const target=e.target.closest('[data-copy-index]');if(!target)return;const i=Number(target.dataset.copyIndex),ok=await copyText(currentDetailValues[i]??'');if(ok){target.classList.add('copied');showCopyToast();setTimeout(()=>target.classList.remove('copied'),850)}else{showCopyToast('Не удалось скопировать')}});$('openDetailTab').onclick=openCurrentDetailInNewTab;$('apiAdvancedBtn').onclick=()=>toggleAdvanced('apiAdvanced','apiAdvancedBtn');$('resultAdvancedBtn').onclick=()=>toggleAdvanced('resultAdvanced','resultAdvancedBtn');$('searchBtn').onclick=doSearch;$('repeatSearchError').onclick=doSearch;$('applyResultBtn').onclick=applyClientFilters;$('retryBtn').onclick=retryFailed;$('catalogRetryBtn').onclick=()=>{$('qRefresh').checked=true;doSearch()};$('failedDetailsBtn').onclick=showFailures;$('csvBtn').onclick=downloadCSV;$('jsonBtn').onclick=downloadJSON;$('apiCoreTypes').onclick=()=>setChecks('.apiDocType','core');$('apiAllTypes').onclick=()=>setChecks('.apiDocType','all');$('apiNoTypes').onclick=()=>setChecks('.apiDocType','none');$('resultCoreTypes').onclick=()=>{setChecks('.resultDocType','core');applyClientFilters()};$('resultAllTypes').onclick=()=>{document.querySelectorAll('.resultDocType').forEach(x=>x.checked=true);applyClientFilters()};$('resultNoTypes').onclick=()=>{document.querySelectorAll('.resultDocType').forEach(x=>x.checked=false);applyClientFilters()};$('resetResultFilters').onclick=resetLocal;$('pageSize').onchange=()=>{currentPage=1;loadLocalPage()};$('firstPage').onclick=()=>{currentPage=1;loadLocalPage()};$('prevPage').onclick=()=>{currentPage=Math.max(1,currentPage-1);loadLocalPage()};$('nextPage').onclick=()=>{currentPage++;loadLocalPage()};$('lastPage').onclick=()=>{currentPage=Math.max(1,Math.ceil(filteredCount/effectivePageSize));loadLocalPage()};document.querySelectorAll('[data-close]').forEach(x=>x.onclick=()=>closeModal(x.dataset.close));document.querySelectorAll('.modal').forEach(m=>m.onclick=e=>{if(e.target===m)closeModal(m.id)});$('copyJson').onclick=async()=>{await navigator.clipboard.writeText(currentRawText);$('copyJson').textContent='Скопировано';setTimeout(()=>$('copyJson').textContent='Копировать JSON',900)};
+$('stopSearchBtn').onclick=stopSearch;$('detailsModal').addEventListener('click',async e=>{const target=e.target.closest('[data-copy-index]');if(!target)return;const i=Number(target.dataset.copyIndex),ok=await copyText(currentDetailValues[i]??'');if(ok){target.classList.add('copied');showCopyToast();setTimeout(()=>target.classList.remove('copied'),850)}else{showCopyToast('Не удалось скопировать')}});$('openDetailTab').onclick=openCurrentDetailInNewTab;$('apiAdvancedBtn').onclick=()=>toggleAdvanced('apiAdvanced','apiAdvancedBtn');$('resultAdvancedBtn').onclick=()=>toggleAdvanced('resultAdvanced','resultAdvancedBtn');$('searchBtn').onclick=doSearch;$('repeatSearchError').onclick=()=>isQuickMode()?doQuickSearch():doSearch();$('applyResultBtn').onclick=applyClientFilters;$('retryBtn').onclick=retryFailed;$('catalogRetryBtn').onclick=()=>{if(isQuickMode()){doQuickSearch(true);return}$('qRefresh').checked=true;doSearch()};$('failedDetailsBtn').onclick=showFailures;$('csvBtn').onclick=downloadCSV;$('jsonBtn').onclick=downloadJSON;$('apiCoreTypes').onclick=()=>setChecks('.apiDocType','core');$('apiAllTypes').onclick=()=>setChecks('.apiDocType','all');$('apiNoTypes').onclick=()=>setChecks('.apiDocType','none');$('resultCoreTypes').onclick=()=>{setChecks('.resultDocType','core');applyClientFilters()};$('resultAllTypes').onclick=()=>{document.querySelectorAll('.resultDocType').forEach(x=>x.checked=true);applyClientFilters()};$('resultNoTypes').onclick=()=>{document.querySelectorAll('.resultDocType').forEach(x=>x.checked=false);applyClientFilters()};$('resetResultFilters').onclick=resetLocal;$('pageSize').onchange=()=>{currentPage=1;loadLocalPage()};$('firstPage').onclick=()=>{currentPage=1;loadLocalPage()};$('prevPage').onclick=()=>{currentPage=Math.max(1,currentPage-1);loadLocalPage()};$('nextPage').onclick=()=>{currentPage++;loadLocalPage()};$('lastPage').onclick=()=>{currentPage=Math.max(1,Math.ceil(filteredCount/effectivePageSize));loadLocalPage()};document.querySelectorAll('[data-close]').forEach(x=>x.onclick=()=>closeModal(x.dataset.close));document.querySelectorAll('.modal').forEach(m=>m.onclick=e=>{if(e.target===m)closeModal(m.id)});$('copyJson').onclick=async()=>{await navigator.clipboard.writeText(currentRawText);$('copyJson').textContent='Скопировано';setTimeout(()=>$('copyJson').textContent='Копировать JSON',900)};
 function bindKeyboardClick(element){
   element.addEventListener('keydown',event=>{
     if(event.key!=='Enter'&&event.key!==' ')return;
@@ -5651,6 +6035,224 @@ updateSortIndicators();
 $('toggleApiKey').onclick=()=>{const input=$('newApiKey'),btn=$('toggleApiKey'),show=input.type==='password';input.type=show?'text':'password';btn.classList.toggle('visible',show);btn.setAttribute('aria-pressed',show?'true':'false')};
 $('apiKeyBtn').onclick=()=>{openModal('keyModal');loadKeys(false)};$('addApiKeyBtn').onclick=addApiKey;$('newApiKey').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addApiKey()}});$('keyList').addEventListener('click',e=>{const s=e.target.closest('.key-select'),d=e.target.closest('.key-delete'),r=e.target.closest('.key-reveal');if(s)selectKey(s.dataset.id);if(d)deleteKey(d.dataset.id);if(r)toggleRevealKey(r.dataset.id)});loadKeys(true);
 updateApiSummary();render();updateStats();restoreSession();checkVersion();
+const QUICK_HASH='#quick-rereg';
+const quickFields={rnm:'quickRnm',kkt_factory_number:'quickKkt',fs_number:'quickFn',
+                   internal_name:'quickName',retail_place:'quickPlace',address:'quickAddress'};
+let quickTerms=[],quickConditions=[],quickScopeStore=null,quickPage=1,quickItems=[];
+let quickController=null,quickFilterTimer=null;
+
+function isQuickMode(){return document.body.classList.contains('quick-mode')}
+
+function renderQuickTokens(){
+  const chips=[...quickTerms,...quickConditions.map(c=>CONDITION_LABELS[c.type]+' '+c.data)];
+  $('quickTokens').innerHTML=chips.map((text,index)=>
+    '<div class="token"><span title="'+esc(text)+'">'+esc(text)+'</span><button type="button" data-quick-chip="'+index+'" aria-label="Удалить условие">×</button></div>'
+  ).join('');
+}
+function addQuickTokens(){
+  quickTerms=[...new Set([...quickTerms,...splitTerms($('quickTokenInput').value)])];
+  $('quickTokenInput').value='';
+  renderQuickTokens();
+}
+function syncQuickScope(){
+  const store=lastResponse?.store_id||'';
+  if(quickScopeStore===store)return;
+  quickScopeStore=store;
+  const scope=lastResponse?.query_filters||apiPayload();
+  $('quickFrom').value=scope.date_from||$('dateFrom').value;
+  $('quickTo').value=scope.date_to||$('dateTo').value;
+  for(const [key,id] of Object.entries(quickFields))$(id).value=scope[key]||'';
+  quickTerms=[...(scope.query_terms||[])];
+  quickConditions=(scope.query_conditions||[]).filter(c=>!DOCUMENT_QUERY_TYPES.has(c.type));
+  renderQuickTokens();
+}
+function setQuickMode(moveFocus=false){
+  const active=location.hash===QUICK_HASH;
+  document.body.classList.toggle('quick-mode',active);
+  $('quickModeBtn').setAttribute('aria-pressed',String(active));
+  $('quickModeBtn').textContent=active?'Обычный режим':'Быстрый перерег';
+  $('quickSearchForm').hidden=$('quickResults').hidden=!active;
+  if(active){
+    syncQuickScope();
+    loadQuickOperations(1);
+    if(moveFocus)$('quickHeading').focus();
+  }else{
+    quickController?.abort();
+    if(moveFocus)$('quickModeBtn').focus();
+  }
+}
+function refreshQuickResult(){
+  if(isQuickMode()){syncQuickScope();loadQuickOperations(1)}
+}
+async function doQuickSearch(refreshCatalog=false){
+  if(!$('quickSearchForm').reportValidity())return;
+  if(!hasActiveKey()){openModal('keyModal');return}
+  const payload={
+    date_from:$('quickFrom').value,date_to:$('quickTo').value,
+    query_terms:[...new Set([...quickTerms,...splitTerms($('quickTokenInput').value)])],
+    query_conditions:quickConditions,refresh_kkt:refreshCatalog,
+    ...Object.fromEntries(Object.entries(quickFields).map(([key,id])=>[key,$(id).value.trim()])),
+    ya_api_parallelism:Number($('qApiParallelism').value),
+  };
+  payload.load_kkt_names=Boolean(payload.internal_name);
+  clearSearchError();setBusyUi(true);$('statusText').textContent='Запуск…';$('progressBar').style.width='0%';
+  try{
+    const response=await fetch('/api/quick-rereg/search',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    const data=await response.json();
+    if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'Проверьте параметры запроса.');
+    await watchSearch(true,{reveal:true});
+  }catch(error){
+    setBusyUi(false);$('statusbar').classList.remove('show');showSearchError(error.message);
+  }
+}
+async function loadQuickOperations(page){
+  quickController?.abort();
+  const store=lastResponse?.store_id;
+  const status=$('quickResultMeta');
+  $('quickList').replaceChildren();$('quickPager').hidden=true;quickItems=[];
+  if(!store){
+    status.textContent='Запросите отчёты по нужным кассам или периоду.';
+    return;
+  }
+  const controller=new AbortController();quickController=controller;
+  status.textContent='Читаю отчёты из последней выгрузки…';
+  const filters=new URLSearchParams({store_id:store,page:String(page),term:$('quickLocalSearch').value.trim()});
+  try{
+    const response=await fetch('/api/quick-rereg?'+filters,{cache:'no-store',signal:controller.signal});
+    const data=await response.json();
+    if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'Не удалось загрузить список.');
+    if(controller.signal.aborted||store!==lastResponse?.store_id)return;
+    quickPage=data.page;quickItems=data.operations;
+    if(!data.total_operations){
+      status.textContent='В последней выгрузке нет отчётов для перерегистрации. Запросите отчёты по выбранному периоду.';
+      return;
+    }
+    status.textContent=data.total?'Операций найдено: '+data.total+' из '+data.total_operations:'По этому условию операций нет.';
+    $('quickList').innerHTML=quickItems.map(({report:r,close,title},index)=>
+      '<button class="quick-operation" type="button" data-quick-operation="'+index+'"><span><strong>'+
+      esc(r.name||r.kkt_model||r.place||(r.serial?'ККТ № '+r.serial:'ККТ'))+'</strong><small>'+
+      esc([r.rnm?'РНМ '+r.rnm:'',r.serial?'ЗН ККТ '+r.serial:''].filter(Boolean).join(' · ')||'РНМ не указан')+
+      '</small></span><span class="quick-operation-action"><strong>'+esc(title)+'</strong><small>'+
+      esc(r.address||r.place||('ФН '+r.fn))+'</small></span><span class="quick-operation-date">'+
+      esc([r.date,r.time].filter(Boolean).join(' '))+'<small>'+(close?'2 документа':'1 документ')+'</small></span></button>'
+    ).join('');
+    const pages=Math.max(1,Math.ceil(data.total/data.page_size));
+    $('quickPager').hidden=pages===1;$('quickPage').textContent='Страница '+quickPage+' из '+pages;
+    $('quickPrev').disabled=quickPage===1;$('quickNext').disabled=quickPage===pages;
+  }catch(error){
+    if(error.name!=='AbortError'&&quickController===controller)status.textContent=error.message;
+  }
+}
+function quickValue(label,value,note=''){
+  const text=String(value??'');
+  const labelHTML='<small>'+esc(label)+'</small>';
+  if(!text)return '<div class="quick-value">'+labelHTML+'<span>Нет данных</span>'+(note?'<small>'+esc(note)+'</small>':'')+'</div>';
+  return '<button class="quick-value" type="button" data-quick-copy="'+esc(text)+'" title="Скопировать">'+
+    labelHTML+'<strong>'+esc(text)+'</strong>'+(note?'<small>'+esc(note)+'</small>':'')+'</button>';
+}
+function quickBlock(title,fields){
+  return '<section class="quick-block"><h3>'+esc(title)+'</h3><div class="quick-card-grid">'+
+    fields.map(field=>quickValue(...field)).join('')+'</div></section>';
+}
+function quickReportBlock(report){
+  const title={registration:'Отчёт о регистрации',reregistration:'Отчёт об изменении параметров регистрации',
+               close:'Отчёт о закрытии фискального накопителя'}[report.kind];
+  return quickBlock(title,[['Дата получения фискального признака',report.date],['Время получения фискального признака',report.time],
+    ['Номер фискального документа',report.fd],['Фискальный признак',report.fpd]]);
+}
+function openQuickCard(operation){
+  const {report:r,close,title,reasons,notes}=operation;
+  const replacement=title==='Замена ФН'||title==='Возможная замена ФН';
+  const sections=[quickBlock('ККТ',[
+    ['Регистрационный номер',r.rnm],['Заводской номер ККТ',r.serial],
+    ...(r.kkt_model?[['Модель ККТ',r.kkt_model]]:[]),
+  ])];
+  if(notes.length)sections.push(...notes.map(note=>'<p class="quick-note">'+esc(note)+'</p>'));
+  if(reasons.length>1)sections.push('<p class="quick-meta">'+esc(reasons.join(', '))+'</p>');
+  if(close)sections.push(quickReportBlock(close));
+  const modelNote=r.model_source||(r.fn?'Сверьте модель по паспорту ФН или реестру ФНС.':'');
+  const fnBlock=quickBlock(replacement?'Новые сведения о фискальном накопителе':'Сведения о фискальном накопителе',
+    [['Модель фискального накопителя',r.model,modelNote],['Заводской номер ФН',r.fn]]);
+  sections.push(...(r.kind==='close'?[quickReportBlock(r),fnBlock]:[fnBlock,quickReportBlock(r)]));
+  if(r.kind!=='close'){
+    const has=(pattern)=>reasons.some(reason=>pattern.test(reason));
+    const initial=r.kind==='registration',unclear=!reasons.length&&!replacement;
+    const settings=[];
+    if(initial||unclear||has(/адрес|реквизит/))settings.push(['Адрес расчётов',r.address],['Место расчётов',r.place]);
+    if(initial||has(/Смена ОФД/))settings.push(['Оператор фискальных данных',r.ofd],['ИНН ОФД',r.ofd_inn]);
+    if(initial||has(/наименование пользователя|реквизит/))settings.push(['Наименование пользователя ККТ',r.user],['ИНН пользователя',r.inn]);
+    if(initial||has(/налогообложения|настроек/))settings.push(['Системы налогообложения',r.taxation]);
+    if(has(/номера автомата/))settings.push(['Номер автомата',r.machine]);
+    if(has(/версии ФФД/))settings.push(['Версия ФФД',r.ffd]);
+    if(has(/версии модели ККТ/))settings.push(['Версия ККТ',r.kkt_version]);
+    if(settings.length)sections.push(quickBlock('Сведения для регистрации',settings));
+    if(initial||unclear||has(/режим|БСО|настроек|Иная причина/)){
+      const flags=Object.entries(r.flags).map(([label,on])=>'<li><span>'+esc(label)+'</span><b>'+(on?'Да':'Нет')+'</b></li>');
+      sections.push('<section class="quick-block"><h3>Признаки применения ККТ</h3>'+
+        (flags.length?'<ul class="quick-flag-list">'+flags.join('')+'</ul>':'<p class="quick-meta">В отчёте нет сведений о признаках применения.</p>')+'</section>');
+    }
+  }
+  for(const document of [close,r].filter(Boolean)){
+    const label=close?(document===close?' отчёта о закрытии':' отчёта об изменении'):'';
+    sections.push('<details class="raw-details quick-raw" data-quick-raw="'+document.rid+
+      '"><summary>Полный ответ API'+label+'</summary><div class="raw-content"><p role="status"></p>'+
+      '<button type="button" class="btn mini" data-quick-copy-raw hidden>Копировать JSON</button><pre></pre></div></details>');
+  }
+  $('quickCardTitle').textContent=title;
+  $('quickCardBody').innerHTML=sections.join('');
+  const store=lastResponse.store_id;
+  for(const details of $('quickCardBody').querySelectorAll('[data-quick-raw]')){
+    details.addEventListener('toggle',async()=>{
+      if(!details.open||details.dataset.loaded)return;
+      details.dataset.loaded='1';
+      const progress=details.querySelector('p');
+      progress.textContent='Загрузка…';
+      try{
+        const params=new URLSearchParams({store_id:store,row_id:details.dataset.quickRaw,enrich:'true'});
+        const response=await fetch('/api/document?'+params,{cache:'no-store'});
+        const data=await response.json();
+        if(!response.ok)throw new Error('Не удалось получить ответ API. Откройте блок повторно.');
+        details.querySelector('pre').textContent=data.raw_json||'';
+        details.querySelector('button').hidden=!data.raw_json;
+        progress.textContent=data.detail_warning||'';
+      }catch(error){progress.textContent=error.message;delete details.dataset.loaded}
+    });
+  }
+  openModal('quickCardModal');
+}
+$('quickModeBtn').addEventListener('click',()=>{
+  history.pushState(null,'',location.pathname+location.search+(isQuickMode()?'':QUICK_HASH));
+  setQuickMode(true);
+});
+window.addEventListener('hashchange',()=>setQuickMode());
+$('quickSearchForm').addEventListener('submit',event=>{event.preventDefault();doQuickSearch()});
+$('quickTokenAdd').addEventListener('click',addQuickTokens);
+$('quickTokenInput').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();addQuickTokens()}});
+$('quickTokens').addEventListener('click',event=>{
+  const button=event.target.closest('[data-quick-chip]');
+  if(!button)return;
+  const index=Number(button.dataset.quickChip);
+  if(index<quickTerms.length)quickTerms.splice(index,1);
+  else quickConditions.splice(index-quickTerms.length,1);
+  renderQuickTokens();
+});
+$('quickLocalSearch').addEventListener('input',()=>{
+  clearTimeout(quickFilterTimer);quickFilterTimer=setTimeout(()=>loadQuickOperations(1),200);
+});
+$('quickPrev').addEventListener('click',()=>loadQuickOperations(quickPage-1));
+$('quickNext').addEventListener('click',()=>loadQuickOperations(quickPage+1));
+$('quickList').addEventListener('click',event=>{
+  const button=event.target.closest('[data-quick-operation]');
+  if(button){button.focus({preventScroll:true});openQuickCard(quickItems[Number(button.dataset.quickOperation)])}
+});
+$('quickCardBody').addEventListener('click',async event=>{
+  const button=event.target.closest('[data-quick-copy],[data-quick-copy-raw]');
+  if(!button)return;
+  const text=button.dataset.quickCopy??button.closest('details').querySelector('pre').textContent;
+  showCopyToast(await copyText(text)?'Скопировано':'Не удалось скопировать');
+});
+setQuickMode();
 const settingsParams=new URLSearchParams(location.search),requestedLoadSettings=settingsParams.get('load-settings'),requestedSettings=settingsParams.get('settings');
 if(requestedLoadSettings!==null||requestedSettings!==null)openLoadSettings(requestedLoadSettings||'all').then(()=>{if(requestedSettings==='history')$('settingsHistory').scrollIntoView({block:'start'})});
 </script>

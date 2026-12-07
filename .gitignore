@@ -27,6 +27,7 @@ Desktop.ini
 !.env.example
 runtime.json
 runtime_settings.json
+fn_access_exclusions.json
 last_search.json
 results/
 *.sqlite*

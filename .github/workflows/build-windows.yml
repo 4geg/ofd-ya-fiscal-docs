@@ -96,10 +96,19 @@ jobs:
           Rename-Item -LiteralPath "dist/ofd-ya-fiscal-docs.exe" -NewName $exeName
           $hash = (Get-FileHash "dist/$exeName" -Algorithm SHA256).Hash.ToLower()
           $zipName = "ofd-ya-fiscal-docs_$($appVersion.Trim())_Windows.zip"
-          Compress-Archive -Path "dist/$exeName", "README.md", "CHANGELOG.md", "AI_GUIDE.md", "API_AUDIT.md" -DestinationPath "dist/$zipName"
+          Compress-Archive -Path "dist/$exeName", "LICENSE", "README.md", "CHANGELOG.md", "AI_GUIDE.md", "API_AUDIT.md" -DestinationPath "dist/$zipName"
           $zipHash = (Get-FileHash "dist/$zipName" -Algorithm SHA256).Hash.ToLower()
           @("$hash  $exeName", "$zipHash  $zipName") | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
           "APP_VERSION=$($appVersion.Trim())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Prepare release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = [regex]::Escape($env:APP_VERSION)
+          $section = [regex]::Match((Get-Content -Raw -Encoding utf8 CHANGELOG.md), "(?ms)^## $version[^\S\r\n][^\r\n]*\r?\n(.*?)(?=^## |\z)")
+          if (!$section.Success -or !$section.Groups[1].Value.Trim()) { throw "Missing changelog for $env:APP_VERSION" }
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist/release-notes.md'), $section.Groups[1].Value.Trim())
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
@@ -114,6 +123,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: dist/release-notes.md
           files: |
             dist/ofd-ya-fiscal-docs_*.exe
             dist/*_Windows.zip

@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 6, 3, 0),
-    prodvers=(1, 6, 3, 0),
+    filevers=(2, 0, 0, 0),
+    prodvers=(2, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', '4geg'),
           StringStruct('FileDescription', 'ofd-ya-fiscal-docs — фискальные документы ЯОФД'),
-          StringStruct('FileVersion', '1.6.3'),
+          StringStruct('FileVersion', '2.0'),
           StringStruct('InternalName', 'ofd-ya-fiscal-docs'),
           StringStruct('LegalCopyright', '4geg'),
-          StringStruct('OriginalFilename', 'ofd-ya-fiscal-docs_1.6.3.exe'),
+          StringStruct('OriginalFilename', 'ofd-ya-fiscal-docs_2.0.exe'),
           StringStruct('ProductName', 'ofd-ya-fiscal-docs'),
-          StringStruct('ProductVersion', '1.6.3')
+          StringStruct('ProductVersion', '2.0')
         ]
       )
     ]),

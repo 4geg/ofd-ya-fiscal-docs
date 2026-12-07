@@ -20,6 +20,7 @@ CACHE_FILE = APP_DATA_DIR / "ofd_kkm_cache.json"
 LOG_DIR = APP_DATA_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 RUNTIME_SETTINGS_FILE = APP_DATA_DIR / "runtime_settings.json"
+FN_ACCESS_EXCLUSIONS_FILE = APP_DATA_DIR / "fn_access_exclusions.json"
 LOAD_PROFILES = {
     "economy": {"name": "Минимальный", "concurrency_cap": 30, "intermediate_memory_mb": 32, "sqlite_cache_mb": 2, "storage_mode": "disk", "http_chunk_kb": 16, "page_rows": 100},
     "normal": {"name": "Средний", "concurrency_cap": 120, "intermediate_memory_mb": 64, "sqlite_cache_mb": 4, "storage_mode": "disk", "http_chunk_kb": 32, "page_rows": 200},
@@ -55,6 +56,17 @@ _SETTINGS_LISTENERS: list[Any] = []
 def register_settings_listener(callback: Any) -> None:
     if callback not in _SETTINGS_LISTENERS:
         _SETTINGS_LISTENERS.append(callback)
+
+
+def get_fn_access_exclusions() -> set[str]:
+    try:
+        values = json.loads(FN_ACCESS_EXCLUSIONS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(values, list):
+        return set()
+    return {fn for fn in values if isinstance(fn, str) and len(fn) == 16
+            and fn.isascii() and fn.isdecimal()}
 
 
 def get_runtime_settings() -> dict[str, Any]:
