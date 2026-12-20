@@ -19,7 +19,7 @@ import uvicorn
 from PIL import Image, ImageDraw, ImageFont
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from config_store import APP_DATA_DIR, LOG_DIR, get_runtime_settings, register_settings_listener
+from config_store import APP_DATA_DIR, LOG_DIR, get_runtime_settings, register_settings_listener, set_runtime_setting
 from resource_bundle import ensure_resources
 from version import APP_NAME, APP_DISPLAY_NAME, VERSION, HOST, PORT
 
@@ -139,6 +139,23 @@ def _history_caption(item: Any) -> str:
     info = module.HISTORY_LAST_INFO
     size = "<0,001" if info.get("used_bytes", 0) and info["used_gb"] < .001 else f"{info['used_gb']:.3f}".replace(".", ",")
     return f"Сейчас занято: {size} ГБ, результатов запросов: {info['snapshots']}"
+
+
+def toggle_theme(icon, item) -> None:
+    try:
+        theme = "light" if get_runtime_settings()["theme"] == "dark" else "dark"
+        set_runtime_setting("theme", theme)
+    except OSError:
+        LOGGER.exception("Не удалось сохранить тему")
+        _notify(APP_NAME, "Не удалось сохранить тему интерфейса.")
+
+
+def refresh_tray_settings() -> None:
+    if TRAY is not None and TRAY.visible:
+        TRAY.update_menu()
+
+
+register_settings_listener(refresh_tray_settings)
 
 
 def clear_history(icon=None, item=None) -> None:
@@ -631,6 +648,8 @@ def main() -> None:
     menu = pystray.Menu(
         pystray.MenuItem("Открыть", open_web, default=True),
         pystray.MenuItem("Скопировать ссылку интерфейса", copy_interface_url),
+        pystray.MenuItem("Тёмная тема", toggle_theme,
+                         checked=lambda item: get_runtime_settings()["theme"] == "dark"),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Перезапустить", restart_app),
         pystray.MenuItem(_history_caption, None, enabled=False),

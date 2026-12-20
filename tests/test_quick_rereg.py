@@ -14,6 +14,33 @@ def report(rid, kind, fn, *, rnm=RNM, cause=None, legacy_cause=None, fd=None, ad
 
 
 class OperationGroupingTests(unittest.TestCase):
+    def test_registration_as_first_document_can_complete_fn_replacement(self):
+        closure = report(1, 'close', OLD_FN, fd=100)
+        registration = report(2, 'registration', FN, fd=1)
+        change = report(3, 'reregistration', FN, cause=8, address='Адрес Б')
+        operations = app.quick_registration_operations([change, closure, registration])
+        self.assertEqual(len(operations), 2)
+        self.assertEqual(operations[-1]['title'], 'Возможная замена ФН')
+        self.assertIs(operations[-1]['close'], closure)
+        self.assertIs(operations[-1]['report'], registration)
+
+    def test_registration_stays_separate_for_distant_or_ambiguous_closure(self):
+        closure = report(1, 'close', OLD_FN)
+        registration = report(3, 'registration', FN, fd=1)
+        cases = [
+            [{**closure, 'sort': '2026-10-10T12:01:50'}],
+            [{**closure, 'serial': '0000012'}],
+            [report(4, 'close', OLD_FN)],
+            [{**closure, 'fn': FN}],
+            [closure, report(2, 'close', '1000000000000002')],
+        ]
+        for closures in cases:
+            with self.subTest(closures=closures):
+                operations = app.quick_registration_operations([registration, *closures])
+                operation = next(item for item in operations if item['report'] is registration)
+                self.assertEqual(operation['title'], 'Регистрация ККТ')
+                self.assertIsNone(operation['close'])
+
     def test_replacement_and_later_address_change_are_distinct_operations(self):
         closure = report(1, 'close', OLD_FN, fd=100)
         change = report(2, 'reregistration', FN, fd=1, cause=1, usageConditionSigns=320)

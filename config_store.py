@@ -41,7 +41,7 @@ MANUAL_SETTING_RANGES = {
     "sqlite_cache_mb": (1, 256), "http_chunk_kb": (4, 1024), "page_rows": (10, 1000),
 }
 RUNTIME_SETTING_CHOICES = {
-    "log_limit_mb": (1, 5, 10, 25, 50), "load_profile": tuple(LOAD_PROFILES),
+    "log_limit_mb": (1, 5, 10, 25, 50), "load_profile": tuple(LOAD_PROFILES), "theme": ("light", "dark"),
     "concurrency_cap": (10, 30, 60, 120, 160, 200),
     "intermediate_memory_mb": (16, 32, 64, 128, 256, 512, 1024),
     "sqlite_cache_mb": (1, 2, 4, 8, 16, 32, 64),
@@ -74,7 +74,7 @@ def get_runtime_settings() -> dict[str, Any]:
     global _RUNTIME_SETTINGS
     with _SETTINGS_LOCK:
         if _RUNTIME_SETTINGS is None:
-            settings = {"log_limit_mb": 5, "load_profile": "normal", "manual_modified": False,
+            settings = {"log_limit_mb": 5, "load_profile": "normal", "manual_modified": False, "theme": "light",
                         **{k: v for k, v in LOAD_PROFILES["normal"].items() if k != "name"}}
             try:
                 with RUNTIME_SETTINGS_FILE.open(encoding="utf-8") as stream:
@@ -87,7 +87,7 @@ def get_runtime_settings() -> dict[str, Any]:
                 if "load_profile" not in saved and saved.get("concurrency_cap") == 30:
                     profile_key = "economy"
                 settings.update(load_profile=profile_key, **{k: v for k, v in LOAD_PROFILES[profile_key].items() if k != "name"})
-                for key in ("log_limit_mb", *MANUAL_SETTING_LABELS):
+                for key in ("log_limit_mb", "theme", *MANUAL_SETTING_LABELS):
                     if key in saved:
                         try:
                             validate_runtime_setting(key, saved[key])

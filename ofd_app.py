@@ -590,7 +590,8 @@ def load_saved_search_state() -> None:
         if isinstance(retry_context, dict):
             LAST_SEARCH.update(failed_tasks=retry_context.get("failed_tasks") or [], meta=retry_context.get("meta") or {})
             query_request = LAST_SEARCH["meta"].get("request") or {}
-            if query_request.get("query_conditions"):
+            if any(query_request.get(key) for key in ('query_conditions', 'query_terms', 'rnm',
+                    'kkt_factory_number', 'fs_number', 'internal_name', 'retail_place', 'address')):
                 for task in LAST_SEARCH["failed_tasks"]:
                     task["query_request"] = query_request
         if migrated and persist_search_state():
@@ -815,7 +816,7 @@ def clear_all_search_results() -> dict[str, Any]:
         RESULT_WRITERS.clear()
         STATE.update(running=False, stage="История очищена", done=0, total=0, found=0,
                      errors=0, message="Все результаты запросов удалены", cancelled=False,
-                     error="", history_revision=STATE["history_revision"] + 1)
+                     error="", batch=None, history_revision=STATE["history_revision"] + 1)
         return cleanup_result_stores(clear_history=True)
 
 
@@ -3061,6 +3062,14 @@ def summarise_query_checks(planned_queries: int, successful_queries: int,
 
 
 def result_for_ui(result: dict[str, Any], failed_tasks: list[dict[str, Any]]) -> dict[str, Any]:
+    result = apply_fn_access_exclusions(result, failed_tasks)
+    batch = result.get("batch")
+    if batch and any(stage["phase"] != "completed" for stage in batch["stages"]):
+        return {**result, "completeness": {**result["completeness"], "full_coverage": False}}
+    return result
+
+
+def apply_fn_access_exclusions(result: dict[str, Any], failed_tasks: list[dict[str, Any]]) -> dict[str, Any]:
     exclusions = get_fn_access_exclusions()
     if not exclusions:
         return result
@@ -3143,14 +3152,10 @@ def build_payload(
     }
 
 
-async def perform_search(request: SearchRequest) -> dict[str, Any]:
-    profile = get_load_profile()
-    # The single saved load setting replaces the old filter-panel override.
-    request.concurrency = profile["concurrency_cap"]
-    SEARCH_PROFILE.set(profile)
-    SEARCH_CONCURRENCY_CAP.set(profile["concurrency_cap"])
-    started = time.perf_counter()
+SEARCH_STAGE_DAYS = 30
 
+
+def search_period(request: SearchRequest) -> tuple[datetime, datetime]:
     try:
         start_day = datetime.strptime(request.date_from, "%Y-%m-%d")
         end_day = datetime.strptime(request.date_to, "%Y-%m-%d")
@@ -3164,8 +3169,56 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
 
     if period_end < period_start:
         raise ValueError("Конец периода не может быть раньше начала")
-    if period_end - period_start > timedelta(days=30):
-        raise ValueError("Выбери период не более 30 дней, как в исходной программе")
+    return period_start, period_end
+
+
+def split_search_request(request: SearchRequest) -> list[SearchRequest]:
+    start, end = search_period(request)
+    day, last_day = start.date(), end.date()
+    stages = []
+    while True:
+        final_day = day + timedelta(days=min(SEARCH_STAGE_DAYS - 1, (last_day - day).days))
+        stages.append(request.model_copy(update={
+            'date_from': day.isoformat(), 'date_to': final_day.isoformat(),
+            'time_from': request.time_from if day == start.date() else '00:00',
+            'time_to': request.time_to if final_day == last_day else '23:59',
+            'refresh_kkt': request.refresh_kkt and not stages,
+        }))
+        if final_day == last_day:
+            return stages
+        day = final_day + timedelta(days=1)
+
+
+async def open_search_store(copy_from: DiskRows | None = None) -> DocumentStore:
+    copied: list[DocumentStore] = []
+
+    def create_store() -> DocumentStore:
+        copied.append(DocumentStore(copy_from=copy_from))
+        return copied[0]
+
+    try:
+        store = await finish_storage_work(create_store) if copy_from is not None else DocumentStore()
+    except asyncio.CancelledError:
+        if copied:
+            copied[0].cancelled.set()
+            await finish_storage_work(copied[0].close)
+            remove_unpublished_store(copied[0])
+        raise
+    SEARCH_STORE.set(store)
+    return store
+
+
+async def perform_search(request: SearchRequest, *, batch_request: SearchRequest | None = None,
+                         previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    profile = get_load_profile()
+    # The single saved load setting replaces the old filter-panel override.
+    request.concurrency = profile["concurrency_cap"]
+    SEARCH_PROFILE.set(profile)
+    SEARCH_CONCURRENCY_CAP.set(profile["concurrency_cap"])
+    started = time.perf_counter()
+    period_start, period_end = search_period(request)
+    if (period_end.date() - period_start.date()).days >= SEARCH_STAGE_DAYS:
+        raise ValueError("Этап запроса должен охватывать не более 30 календарных дней")
 
     selected_types = set(request.document_types) & set(DOCUMENT_TYPES)
     if not selected_types:
@@ -3185,7 +3238,8 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
     # При высокой параллельности нужен запас соединений, иначе задачи будут
     # простаивать внутри локального пула, а не реально выполняться параллельно.
     # Never allocate hundreds of idle sockets for a reduced tray limit.
-    ya_configure_transport(request.ya_api_parallelism)
+    if previous is None:
+        ya_configure_transport(request.ya_api_parallelism)
     connection_budget = request.ya_api_parallelism
     max_connections = connection_budget
     max_keepalive = min(connection_budget, 32)
@@ -3196,11 +3250,12 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
     )
     timeout = httpx.Timeout(connect=8, read=30, write=15, pool=10)
 
-    store = DocumentStore()
-    SEARCH_STORE.set(store)
+    store = await open_search_store(previous["rows"] if previous is not None else None)
     async with create_http_client(limits=limits, timeout=timeout, http2=False) as client:
         set_state(stage="Авторизация", done=0, total=1, found=0, errors=0)
         token = await get_token(client)
+        if previous is not None and hashlib.sha256(token.encode()).hexdigest() != previous["meta"]["organisation_key"]:
+            raise ValueError("Для продолжения запроса выбери тот же API-токен, с которым он был запущен")
 
         set_state(stage="Организация", done=0, total=1, found=0, errors=0)
         organisations = await get_organisations(client, token)
@@ -3308,6 +3363,16 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
     rows.sort(key=lambda item: str(item.get("date_sort") or ""), reverse=True)
 
     elapsed = time.perf_counter() - started
+    if previous is not None:
+        base = previous["meta"]["payload_base"]
+        planned_queries += base["planned_queries"]
+        successful_queries += base["successful_queries"]
+        failed_tasks = [*previous["failed_tasks"], *failed_tasks]
+        old_failures = base["catalog_failed_places"]
+        catalog_failed_places = [*old_failures, *(item for item in catalog_failed_places if item not in old_failures)]
+        elapsed += base["initial_elapsed"]
+
+    original_request = batch_request or request
     query_filters = {
         "document_types": sorted(selected_types),
         "load_kkt_names": request.load_kkt_names,
@@ -3315,10 +3380,10 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
         "ya_api_parallelism": request.ya_api_parallelism,
         "query_terms": [term for term in request.query_terms if clean_text(term)],
         "query_conditions": [condition.model_dump() for condition in request.query_conditions],
-        "date_from": request.date_from,
-        "date_to": request.date_to,
-        "time_from": request.time_from,
-        "time_to": request.time_to,
+        "date_from": original_request.date_from,
+        "date_to": original_request.date_to,
+        "time_from": original_request.time_from,
+        "time_to": original_request.time_to,
         "rnm": request.rnm,
         "kkt_factory_number": request.kkt_factory_number,
         "fs_number": request.fs_number,
@@ -3332,8 +3397,8 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
 
     payload = build_payload(
         organisation_name=organisation_name,
-        date_from_user=request.date_from,
-        date_to_user=request.date_to,
+        date_from_user=original_request.date_from,
+        date_to_user=original_request.date_to,
         used_cache=used_cache,
         cache_age_minutes=cache_age,
         kkm_count=all_kkm_count,
@@ -3359,7 +3424,7 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
     LAST_SEARCH["meta"] = {
         "organisation_key": organisation_key,
         "organisation_name": organisation_name,
-        "request": request.model_dump(),
+        "request": original_request.model_dump(),
         "payload_base": {
             **inventory_stats,
             'api_transport': payload['api_transport'],
@@ -3380,7 +3445,8 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
         },
     }
 
-    set_completed_search_state(payload, failed_tasks, 'Есть непроверенные запросы')
+    if batch_request is None:
+        set_completed_search_state(payload, failed_tasks, 'Есть непроверенные запросы')
 
     return payload
 
@@ -3415,19 +3481,7 @@ async def retry_last_failed() -> dict[str, Any]:
     )
     timeout = httpx.Timeout(connect=8, read=30, write=15, pool=10)
 
-    copied: list[DocumentStore] = []
-    def copy_store() -> DocumentStore:
-        copied.append(DocumentStore(copy_from=LAST_SEARCH["rows"]))
-        return copied[0]
-    try:
-        store = await finish_storage_work(copy_store)
-    except asyncio.CancelledError:
-        if copied:
-            copied[0].cancelled.set()
-            await finish_storage_work(copied[0].close)
-            remove_unpublished_store(copied[0])
-        raise
-    SEARCH_STORE.set(store)
+    store = await open_search_store(LAST_SEARCH["rows"])
     async with create_http_client(limits=limits, timeout=timeout) as client:
         token = await get_token(client)
         if hashlib.sha256(token.encode()).hexdigest() != organisation_key:
@@ -3484,6 +3538,8 @@ async def retry_last_failed() -> dict[str, Any]:
         transport[key] = transport.get(key, 0) + old_transport.get(key, 0)
     transport['peak_parallelism'] = max(transport.get('peak_parallelism', 0), old_transport.get('peak_parallelism', 0))
     payload['api_transport'] = base['api_transport'] = transport
+    if (LAST_RESPONSE or {}).get("batch"):
+        payload["batch"] = LAST_RESPONSE["batch"]
     LAST_SEARCH['meta'] = {**meta, 'payload_base': base}
     set_completed_search_state(payload, still_failed, 'Часть запросов всё ещё не выполнена')
 
@@ -3770,17 +3826,28 @@ def quick_registration_operations(reports: list[dict[str, Any]]) -> list[dict[st
             reasons = list(report['reasons'])
             notes = []
             closure = None
+            # Only consider closures since the preceding registration report on this KKT.
+            candidates = [close for close in pending_close
+                if report['fn'] and close['fn'] and close['fn'] != report['fn']
+                and close['sort'] and report['sort'] and close['sort'] <= report['sort']
+                and (not previous or not previous['fn']
+                     or close['fn'] == previous['fn'] != report['fn'])
+                and all(not close[key] or not report[key] or close[key] == report[key]
+                        for key in ('inn', 'serial'))]
             if kind == 'registration':
                 title = 'Регистрация ККТ'
+                if report['fd'] == '1' and len(candidates) == 1:
+                    candidate = candidates[0]
+                    try:
+                        gap = datetime.fromisoformat(report['sort']) - datetime.fromisoformat(candidate['sort'])
+                    except (ValueError, TypeError):
+                        gap = None
+                    if gap is not None and timedelta(0) < gap <= timedelta(days=1):
+                        closure = candidate
+                        paired.add(closure['rid'])
+                        title = 'Возможная замена ФН'
+                        notes.append('ККТ передала отчёт о регистрации как первый ФД на новом ФН. Проверьте вид операции в ФНС.')
             else:
-                # A replacement is the first document on a different drive.
-                # Use only an earlier close from the same registration number
-                # since the preceding registration/change in this selection.
-                candidates = [close for close in pending_close
-                    if report['fn'] and close['fn'] and close['fn'] != report['fn']
-                    and close['sort'] and report['sort'] and close['sort'] <= report['sort']
-                    and (not previous or not previous['fn'] or close['fn'] == previous['fn'])
-                    and (not close['inn'] or not report['inn'] or close['inn'] == report['inn'])]
                 previous_fn_changed = bool(previous and previous['fn'] and report['fn']
                                            and previous['fn'] != report['fn'])
                 explicit_replacement = 'Замена ФН' in reasons
@@ -4073,7 +4140,22 @@ async def api_keys_delete(profile_id: str) -> dict[str, Any]:
 
 @app.get("/", response_class=HTMLResponse)
 async def index() -> str:
-    return HTML
+    return HTML.replace("__SAVED_THEME__", get_runtime_settings()["theme"], 1)
+
+
+class ThemeRequest(BaseModel):
+    theme: Literal["light", "dark"]
+
+
+@app.get("/api/theme")
+def read_theme() -> dict[str, str]:
+    return {"theme": get_runtime_settings()["theme"]}
+
+
+@app.post("/api/theme")
+def save_theme(request: ThemeRequest) -> dict[str, str]:
+    settings = set_runtime_setting("theme", request.theme)
+    return {"theme": settings["theme"]}
 
 
 @app.get("/api/status")
@@ -4082,7 +4164,10 @@ async def status() -> dict[str, Any]:
     if YA_ACTIVE_REQUEST:
         waiting = {key: value for key, value in YA_ACTIVE_REQUEST.items() if key != 'started'}
         waiting['elapsed'] = round(time.monotonic() - YA_ACTIVE_REQUEST['started'], 1)
-    return {**STATE, 'api_wait': waiting, 'api_transport': ya_transport_stats()}
+    result = LAST_RESPONSE or {}
+    return {**STATE, 'api_wait': waiting, 'api_transport': ya_transport_stats(),
+            'store_id': result.get('store_id'), 'published_batch_id': (result.get('batch') or {}).get('id'),
+            'theme': get_runtime_settings()['theme']}
 
 
 class LoadSettingsRequest(BaseModel):
@@ -4177,7 +4262,7 @@ async def session() -> dict[str, Any]:
     }
 
 
-async def publish_search_result(operation, *args) -> None:
+async def publish_search_result(operation, *args, keep_previous: str | None = None) -> None:
     global LAST_RESPONSE
     previous_search = LAST_SEARCH.copy()
     try:
@@ -4201,10 +4286,66 @@ async def publish_search_result(operation, *args) -> None:
             LAST_RESPONSE = payload
     if not saved:
         raise ValueError("Не удалось сохранить результат. Предыдущий результат доступен.")
-    await finish_storage_work(cleanup_result_stores, previous_store_id, publish_current=True)
+    history_id = previous_store_id if keep_previous is None else keep_previous
+    await finish_storage_work(cleanup_result_stores, history_id, publish_current=True)
 
 
-async def _run_search_background(request: SearchRequest) -> None:
+def batch_snapshot(batch: dict[str, Any], *, completed: int | None = None) -> dict[str, Any]:
+    return {"id": batch["id"], "stages": [
+        {**stage, "phase": "completed"} if stage["id"] == completed else dict(stage)
+        for stage in batch["stages"]
+    ]}
+
+
+async def perform_batch_search(request: SearchRequest, stages: list[SearchRequest], batch: dict[str, Any]) -> None:
+    # Keep one history slot for the preceding query, independent of stage count.
+    preceding_store_id = (LAST_RESPONSE or {}).get('store_id') or ''
+    previous = None
+
+    for stage, stage_request in zip(batch["stages"], stages):
+        if stage["phase"] == "skipped":
+            continue
+        stage["phase"] = "running"
+        set_state(stage="Подготовка этапа", done=0, total=0, found=0, errors=0, message="")
+
+        async def run_stage() -> dict[str, Any]:
+            payload = await perform_search(stage_request, batch_request=request, previous=previous)
+            return {**payload, "batch": batch_snapshot(batch, completed=stage["id"])}
+
+        try:
+            await publish_search_result(run_stage, keep_previous=preceding_store_id)
+        except (Exception, asyncio.CancelledError) as error:
+            saved = (LAST_RESPONSE or {}).get("batch") or {}
+            if saved.get("id") == batch["id"] and saved["stages"][stage["id"] - 1]["phase"] == "completed":
+                stage["phase"] = "completed"
+            else:
+                stage["phase"] = "cancelled" if isinstance(error, asyncio.CancelledError) else "failed"
+            raise
+        else:
+            stage["phase"] = "completed"
+            previous = LAST_SEARCH.copy()
+
+    if previous is not None:
+        set_completed_search_state(LAST_RESPONSE, previous["failed_tasks"], 'Есть непроверенные запросы')
+        if any(stage["phase"] == "skipped" for stage in batch["stages"]):
+            set_state(message="Запрос завершён. Некоторые этапы пропущены.")
+
+
+async def finish_batch_state(batch: dict[str, Any]) -> None:
+    global LAST_RESPONSE
+    for stage in batch["stages"]:
+        if stage["phase"] == "pending":
+            stage["phase"] = "cancelled"
+    saved = (LAST_RESPONSE or {}).get("batch") or {}
+    if saved.get("id") != batch["id"] or saved == batch:
+        return
+    payload = {**LAST_RESPONSE, "batch": batch_snapshot(batch)}
+    if await finish_storage_work(persist_search_state, payload, LAST_SEARCH.copy()):
+        LAST_RESPONSE = payload
+
+
+async def _run_search_background(request: SearchRequest, stages: list[SearchRequest] | None = None,
+                                 batch: dict[str, Any] | None = None) -> None:
     global ACTIVE_SEARCH_TASK, ACTIVE_REQUEST
     try:
         async with SEARCH_LOCK:
@@ -4220,7 +4361,10 @@ async def _run_search_background(request: SearchRequest) -> None:
                 error="",
             )
             try:
-                await publish_search_result(perform_search, request)
+                if batch is None:
+                    await publish_search_result(perform_search, request)
+                else:
+                    await perform_batch_search(request, stages, batch)
             except asyncio.CancelledError:
                 set_state(
                     stage="Остановлено",
@@ -4241,6 +4385,8 @@ async def _run_search_background(request: SearchRequest) -> None:
             finally:
                 try:
                     await finish_storage_work(close_search_store)
+                    if batch is not None:
+                        await finish_batch_state(batch)
                 finally:
                     STATE["running"] = False
     finally:
@@ -4258,6 +4404,16 @@ async def search(request: SearchRequest) -> dict[str, Any]:
     if SEARCH_LOCK.locked():
         raise HTTPException(status_code=409, detail="Поиск уже выполняется")
 
+    try:
+        stages = split_search_request(request)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    batch = None
+    if len(stages) > 1:
+        batch = {"id": uuid.uuid4().hex, "stages": [
+            {"id": number, "from": stage.date_from, "to": stage.date_to, "phase": "pending"}
+            for number, stage in enumerate(stages, start=1)
+        ]}
     ACTIVE_REQUEST = request.model_dump()
     set_state(
         running=True,
@@ -4269,12 +4425,27 @@ async def search(request: SearchRequest) -> dict[str, Any]:
         message="",
         cancelled=False,
         error="",
+        batch=batch,
     )
     ACTIVE_SEARCH_TASK = asyncio.create_task(
-        _run_search_background(request),
+        _run_search_background(request, stages, batch),
         name="ofd-search",
     )
-    return {"started": True, "message": "Запрос запущен"}
+    return {"started": True, "message": "Запрос запущен", "batch": batch}
+
+
+@app.post("/api/search/{batch_id}/skip/{stage_id}")
+async def skip_search_stage(batch_id: str, stage_id: int) -> dict[str, Any]:
+    batch = STATE.get("batch")
+    if not STATE["running"] or STATE.get("cancelled") or not batch or batch["id"] != batch_id:
+        raise HTTPException(status_code=409, detail="Этот запрос уже завершён или остановлен")
+    if not 1 <= stage_id <= len(batch["stages"]):
+        raise HTTPException(status_code=404, detail="Этап не найден")
+    stage = batch["stages"][stage_id - 1]
+    if stage["phase"] not in ("pending", "skipped"):
+        raise HTTPException(status_code=409, detail="Можно пропустить только этап, который ещё не начался")
+    stage["phase"] = "skipped"
+    return batch
 
 
 @app.post('/api/quick-rereg/search')
@@ -4291,8 +4462,9 @@ async def stop_search() -> dict[str, Any]:
     task = ACTIVE_SEARCH_TASK
     if task is None or task.done():
         return {"stopping": False, "message": "Активного запроса нет"}
-    set_state(stage="Остановка", message="Останавливаю запрос…", cancelled=True)
-    task.cancel("user_stop")
+    if not STATE.get("cancelled"):
+        set_state(stage="Остановка", message="Останавливаю запрос…", cancelled=True)
+        task.cancel("user_stop")
     return {"stopping": True, "message": "Остановка запроса запрошена"}
 
 
@@ -4362,6 +4534,7 @@ async def retry_failed() -> dict[str, Any]:
         message="",
         cancelled=False,
         error="",
+        batch=None,
     )
     ACTIVE_SEARCH_TASK = asyncio.create_task(
         _run_retry_background(),
@@ -4372,7 +4545,7 @@ async def retry_failed() -> dict[str, Any]:
 
 HTML = r"""
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="__SAVED_THEME__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -4393,6 +4566,7 @@ HTML = r"""
 
 @font-face{font-family:'Noto Sans OFD';src:url('/static/fonts/NotoSans-Variable.ttf') format('truetype');font-weight:100 900;font-style:normal;font-display:swap}
 :root{
+  color-scheme:light;
   --brand-red:#b91b2b;
   --brand-dark-red:#86162d;
   --brand-red-secondary:var(--brand-red);
@@ -4430,11 +4604,55 @@ HTML = r"""
   --overlay:rgba(25,36,58,.40);
   --shadow-tooltip:0 8px 20px rgba(25,36,58,.22);
   --code-text:#e5edfc;
+  --code-bg:#19243a;
+  --on-brand:#ffffff;
   --radius-xl:18px;
   --radius-lg:14px;
   --radius-md:10px;
   --radius-sm:8px;
 }
+:root[data-theme=dark]{
+  color-scheme:dark;
+  --brand-red:#b91b2b;
+  --brand-dark-red:#9e1d36;
+  --brand-red-secondary:#ff9ba5;
+  --brand-cream:#24334c;
+  --brand-navy:#e8eef9;
+  --brand-sky:#aebfda;
+  --bg:#111824;
+  --bg-soft:#171f2d;
+  --card:#1c2636;
+  --surface:#232e40;
+  --surface-2:#2b384d;
+  --surface-3:#364661;
+  --muted:#b3c1d6;
+  --blue:#a6c4ff;
+  --border:#394960;
+  --control-border:#6c829f;
+  --blue-soft:#7085a8;
+  --blue-pale:#2a3d60;
+  --green:#9fdfbf;
+  --green-soft:#1d382e;
+  --amber:#f9d087;
+  --amber-soft:#44351f;
+  --red:#ff9ba5;
+  --red-soft:#482630;
+  --red-hover:#60303c;
+  --shadow:0 2px 6px rgba(0,0,0,.24);
+  --shadow-soft:0 1px 2px rgba(0,0,0,.30);
+  --overlay:rgba(5,9,16,.72);
+  --shadow-tooltip:0 8px 20px rgba(0,0,0,.38);
+  --code-bg:#101827;
+}
+.theme-changing :where(body, body *, body *::before, body *::after){
+  transition:background-color .24s ease,color .24s ease,border-color .24s ease,box-shadow .24s ease;
+}
+#themeToggle{min-width:48px;height:38px;display:inline-grid;place-items:center;padding:0;box-shadow:none}
+#themeToggle svg{width:18px;height:18px}
+#themeToggle .theme-sun,[data-theme=dark] #themeToggle .theme-moon{display:none}
+[data-theme=dark] #themeToggle .theme-sun{display:block}
+:root[data-theme=dark] .key-help a{color:var(--red)}
+:root[data-theme=dark] .token-add{color:var(--red)}
 *{box-sizing:border-box}
 html,body{min-height:100%;overflow-x:clip}
 body{
@@ -4544,7 +4762,7 @@ body{
 .btn:hover{filter:brightness(.985);transform:translateY(-1px)}
 .btn:not(.primary):not(.warn):not(.stop-search):hover{background:var(--surface-2)}
 .btn:active{transform:translateY(0)}
-.btn.primary{background:var(--brand-red);color:var(--card);border:1px solid var(--brand-red);box-shadow:none}
+.btn.primary{background:var(--brand-red);color:var(--on-brand);border:1px solid var(--brand-red);box-shadow:none}
 .btn.warn{background:var(--amber-soft);color:var(--amber)}
 .btn.stop-search{background:var(--red-soft);color:var(--red);min-width:88px;box-shadow:none}
 .btn.stop-search:hover{background:var(--red-hover)}
@@ -4812,7 +5030,9 @@ tbody tr.last-viewed td:first-child{font-weight:700;color:var(--blue)}
 tbody tr.last-viewed:hover td{background:var(--surface-3)}
 .muted{color:var(--muted)}
 .type{font-weight:600}
-.type,.type-pill,.detail-type-chip{color:var(--type-color);background-color:var(--type-tint)}
+:is(.type,.type-pill,.check.document-type,#detailsModal){--type-color:var(--type-light,var(--muted))}
+[data-theme=dark] :is(.type,.type-pill,.check.document-type,#detailsModal){--type-color:var(--type-dark,var(--muted))}
+.type,.type-pill,.detail-type-chip{color:var(--type-color);background-color:color-mix(in srgb,var(--type-color) 11%,transparent)}
 .type{display:inline-block;padding:5px 9px;border-radius:999px}
 .check.document-type{color:var(--type-color)}
 .check.document-type input{accent-color:var(--type-color)}
@@ -4887,7 +5107,7 @@ a.btn{text-decoration:none;display:inline-flex;align-items:center;justify-conten
 .raw-details[open] summary:after{transform:rotate(180deg)}
 .raw-content{padding:0 12px 12px}
 .raw-actions{display:flex;justify-content:flex-end;margin:0 0 8px}
-pre{margin:0;background:var(--brand-navy);color:var(--code-text);border-radius:18px;padding:16px;overflow:auto;max-height:420px;font-family:var(--font-mono);font-size:12px}
+pre{margin:0;background:var(--code-bg);color:var(--code-text);border-radius:18px;padding:16px;overflow:auto;max-height:420px;font-family:var(--font-mono);font-size:12px}
 button,input,select,textarea{font-family:inherit}
 b,strong{font-weight:600}
 body{font-weight:400;font-synthesis:none}
@@ -5000,7 +5220,7 @@ body{font-weight:400;font-synthesis:none}
 .btn.icon.open{color:var(--blue)}
 .inline-help{color:var(--blue)}
 .token-add{color:var(--brand-red)}
-.token-add:hover{color:var(--card)}
+.token-add:hover,:root[data-theme=dark] .token-add:hover{color:var(--on-brand)}
 .pager button:not(:disabled){color:var(--blue-deep)}
 #prevPage::after,#nextPage::after{content:'';display:block;width:7px;height:7px;border-block-start:2px solid;border-inline-end:2px solid;transform:rotate(45deg)}
 #prevPage::after{transform:rotate(-135deg)}
@@ -5023,9 +5243,9 @@ body{font-weight:400;font-synthesis:none}
 .topbar{border-bottom:1px solid var(--border)}
 .brand{display:flex;align-items:center;gap:7px;color:var(--brand-navy);white-space:nowrap}
 .brand .brand-arrow{color:var(--brand-sky);font-size:25px}
-.brand .brand-ya{display:inline-flex;align-items:center;justify-content:center;background:var(--brand-red);color:var(--card);width:30px;height:32px;border-radius:5px;font-size:25px;font-weight:700}
+.brand .brand-ya{display:inline-flex;align-items:center;justify-content:center;background:var(--brand-red);color:var(--on-brand);width:30px;height:32px;border-radius:5px;font-size:25px;font-weight:700}
 .brand .brand-title{color:var(--brand-navy);font-size:16px;margin-left:4px}
-.btn.primary:not(:disabled):hover,.btn.primary:not(:disabled):active{background:var(--brand-dark-red);color:var(--card)}
+.btn.primary:not(:disabled):hover,.btn.primary:not(:disabled):active{background:var(--brand-dark-red);color:var(--on-brand)}
 #applyResultBtn{background:var(--blue-pale);color:var(--blue);border-color:var(--blue)}
 #applyResultBtn:not(:disabled):hover{background:var(--blue);color:var(--card)}
 .api-key-btn.active:hover{background:var(--surface-2);border-color:var(--brand-sky)}
@@ -5057,6 +5277,19 @@ input[type=checkbox],input[type=radio]{accent-color:var(--blue)}
 .quick-mode [data-standard],.quick-mode .reset-group,.quick-mode .summary,
 .quick-mode #typeSummary,.quick-mode #memoryWarning,.quick-mode #catalogRetryBtn{display:none!important}
 .quick-mode #completeness.ok{display:none}
+.batch-progress{margin-bottom:12px;padding:12px 16px}
+.batch-progress summary{cursor:pointer;color:var(--blue-deep);padding:4px 0}
+.batch-stages{padding:0;margin:8px 0 0;list-style:none;max-height:270px;overflow:auto}
+.batch-stage{display:grid;grid-template-columns:1fr minmax(7rem,auto) auto;align-items:center;gap:8px 12px;min-height:44px;padding:4px 8px;border-top:1px solid var(--border)}
+.batch-stage .btn{grid-column:3;height:32px}
+.batch-phase{color:var(--muted)}
+.batch-stage[data-phase=completed] .batch-phase{color:var(--green)}
+.batch-stage[data-phase=running] .batch-phase{color:var(--blue)}
+.batch-stage[data-phase=failed] .batch-phase{color:var(--red)}
+@media(max-width:560px){
+  .batch-stage{grid-template-columns:1fr auto}
+  .batch-stage .btn{grid-column:2;grid-row:1/3}
+}
 #quickModeBtn{min-height:38px;white-space:nowrap;box-shadow:none}
 #quickModeBtn[aria-pressed=true]{background:var(--blue);color:var(--card)}
 .quick-form,.quick-results{padding:20px}
@@ -5109,7 +5342,7 @@ button.quick-value:hover{background:var(--blue-pale)}
 </style>
 </head>
 <body>
-<div class="topbar"><div class="brand" aria-label="ОФД-Я — Фискальные документы">ОФД<span class="brand-arrow" aria-hidden="true">›</span><span class="brand-ya">Я</span><span class="brand-title">Фискальные документы</span></div><div class="topbar-actions"><a id="versionBtn" class="version-chip version-button ui-tooltip" href="__RELEASE_LINK__" target="_blank" rel="noopener" data-tip="Релизы ЯОФД / документация API">v__APP_VERSION__<span id="versionAlert" class="version-alert" style="display:none">!</span></a><button type="button" class="btn mini" id="quickModeBtn" aria-label="Быстрый перерег" aria-pressed="false">Быстрый перерег</button><div class="reset-group"><span class="reset-caption">Сброс</span><div class="reset-control" role="group" aria-label="Сброс фильтров и результата"><button id="resetAllFiltersBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры" aria-label="Сбросить фильтры"><span class="reset-arrow" aria-hidden="true">↻</span>Фильтры</button><button id="resetEverythingBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры и результат" aria-label="Сбросить фильтры и результат"><span class="reset-arrow" aria-hidden="true">↻</span>Всё</button><button id="resetLoadedResultBtn" class="ui-tooltip" type="button" data-tip="Сбросить результат" aria-label="Сбросить результат"><span class="reset-arrow" aria-hidden="true">↻</span>Результат</button></div></div><button id="settingsBtn" class="api-key-btn settings-button" type="button" aria-label="Открыть настройки"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9 3 1-1h4l1 1 .5 2 2 1 2-.5 2 3-.5 2-1.5 1v2l1.5 1 .5 2-2 3-2-.5-2 1-.5 2-1 1h-4l-1-1-.5-2-2-1-2 .5-2-3 .5-2L4 14v-2l-1.5-1L2 9l2-3 2 .5 2-1L9 3Z"/><circle cx="12" cy="12" r="3"/></svg>Настройки</button><button id="apiKeyBtn" class="api-key-btn">API-токен</button></div></div>
+<div class="topbar"><div class="brand" aria-label="ОФД-Я — Фискальные документы">ОФД<span class="brand-arrow" aria-hidden="true">›</span><span class="brand-ya">Я</span><span class="brand-title">Фискальные документы</span></div><div class="topbar-actions"><a id="versionBtn" class="version-chip version-button ui-tooltip" href="__RELEASE_LINK__" target="_blank" rel="noopener" data-tip="Релизы ЯОФД / документация API">v__APP_VERSION__<span id="versionAlert" class="version-alert" style="display:none">!</span></a><button type="button" class="btn mini" id="quickModeBtn" aria-label="Быстрый перерег" aria-pressed="false">Быстрый перерег</button><div class="reset-group"><span class="reset-caption">Сброс</span><div class="reset-control" role="group" aria-label="Сброс фильтров и результата"><button id="resetAllFiltersBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры" aria-label="Сбросить фильтры"><span class="reset-arrow" aria-hidden="true">↻</span>Фильтры</button><button id="resetEverythingBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры и результат" aria-label="Сбросить фильтры и результат"><span class="reset-arrow" aria-hidden="true">↻</span>Всё</button><button id="resetLoadedResultBtn" class="ui-tooltip" type="button" data-tip="Сбросить результат" aria-label="Сбросить результат"><span class="reset-arrow" aria-hidden="true">↻</span>Результат</button></div></div><button id="themeToggle" class="btn mini ui-tooltip" type="button" role="switch" aria-label="Тёмная тема" aria-checked="false" data-tip="Переключить тему"><svg class="theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20.5 15.4A9.1 9.1 0 0 1 8.6 3.5a9.1 9.1 0 1 0 11.9 11.9Z"/></svg><svg class="theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg></button><button id="settingsBtn" class="api-key-btn settings-button" type="button" aria-label="Открыть настройки"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9 3 1-1h4l1 1 .5 2 2 1 2-.5 2 3-.5 2-1.5 1v2l1.5 1 .5 2-2 3-2-.5-2 1-.5 2-1 1h-4l-1-1-.5-2-2-1-2 .5-2-3 .5-2L4 14v-2l-1.5-1L2 9l2-3 2 .5 2-1L9 3Z"/><circle cx="12" cy="12" r="3"/></svg>Настройки</button><button id="apiKeyBtn" class="api-key-btn">API-токен</button></div></div>
 <div class="page">
 
   <form id="quickSearchForm" class="panel quick-form" hidden>
@@ -5186,7 +5419,12 @@ button.quick-value:hover{background:var(--blue-pale)}
     </div>
   </section>
 
-  <div id="statusbar" class="statusbar"><div class="spinner"></div><div class="status-text" id="statusText">Подготовка…</div><div class="progress"><div id="progressBar"></div></div><button id="stopSearchBtn" class="btn stop-search" type="button">Стоп</button></div>
+  <div id="statusbar" class="statusbar"><div class="spinner"></div><div class="status-text" id="statusText">Подготовка…</div><div class="progress"><div id="progressBar"></div></div><button id="stopSearchBtn" class="btn stop-search" type="button">Остановить запрос</button></div>
+  <details id="batchProgress" class="panel batch-progress" hidden open>
+    <summary><strong>Этапы запроса</strong> <span id="batchSummary" class="muted" role="status"></span></summary>
+    <ul id="batchStages" class="batch-stages" aria-label="Периоды запроса"></ul>
+    <p id="batchActionError" class="muted" role="alert" hidden></p>
+  </details>
   <section id="searchError" class="search-error" role="alert" hidden><div class="search-error-main"><div><b id="searchErrorTitle">Запрос не выполнен</b><p id="searchErrorText"></p></div><button id="repeatSearchError" class="btn mini" type="button">Повторить запрос</button></div><details><summary>Подробности для диагностики</summary><pre id="searchErrorDetails"></pre></details></section>
   <div id="memoryWarning" class="heavy-note" style="display:none;margin:10px 12px">Большая выборка, возможна высокая нагрузка на ПК. Документы сохраняются на диске и показываются страницами.</div>
   <div id="completeness" class="completeness"><div class="complete-main"><b id="completeTitle"></b><div id="completeSub" class="complete-sub"></div></div><div><button id="failedDetailsBtn" class="btn" style="display:none">Что не проверено</button> <button id="catalogRetryBtn" class="btn warn" style="display:none">Обновить ККТ и повторить</button> <button id="retryBtn" class="btn warn" style="display:none">Повторить неудачные</button></div></div>
@@ -5324,11 +5562,18 @@ const TYPE_COLORS={
   ticket:'#27694f',open_shift:'#346c8c',close_shift:'#284452',
   receipt_correction:'#a04718',bso:'#806000',bso_correction:'#d90429',unknown:'#586975'
 };
+const DARK_TYPE_COLORS={
+  registration:'#c6cef2',reregistration:'#b9c9de',close:'#ffa2af',
+  ticket:'#9fdfbf',open_shift:'#a6d9fc',close_shift:'#b7dbe0',
+  receipt_correction:'#ffc2a3',bso:'#f5d686',bso_correction:'#ff9ba5',unknown:'#bdcddd'
+};
 const CONDITION_LABELS={rnm:'РНМ',kkt:'ЗН ККТ',fn:'ЗН ФН',fd:'ФД',fpd:'ФПД',shift:'Смена',internal:'Название',retail:'Место установки',address:'Адрес'};
 const DOCUMENT_QUERY_TYPES=new Set(['fd','fpd','shift']);
 const CONDITION_ROW_FIELDS={rnm:'kkm_reg_id',kkt:'kkm_factory_number',fn:'fs_number',fd:'fd',fpd:'fpd',shift:'shift',internal:'kkm_internal_name',retail:'retail_place',address:'address'};
 let apiConditions=[],resultConditions=[],csvPreview=null,csvReadGeneration=0,csvTargetPanel='';
-function typeStyle(key){const color=TYPE_COLORS[key]||TYPE_COLORS.unknown;return '--type-color:'+color+';--type-tint:'+color+'12'}
+function typeStyle(key){
+  return '--type-light:'+(TYPE_COLORS[key]||TYPE_COLORS.unknown)+';--type-dark:'+(DARK_TYPE_COLORS[key]||DARK_TYPE_COLORS.unknown);
+}
 function conditionIdentity(c){return [c.type,c.completeness,c.type==='fpd'?c.data:lc(c.data)].join('\u0000')}
 function typedConditionMatches(value,c){
   if(value==null)return false;
@@ -5582,24 +5827,118 @@ async function fetchSession(){
   return data;
 }
 function applyRequestToUi(p){if(!p)return;if(p.date_from)$('dateFrom').value=p.date_from;if(p.date_to)$('dateTo').value=p.date_to;$('timeFrom').value=p.time_from||'00:00';$('timeTo').value=p.time_to||'23:59';apiTerms=Array.isArray(p.query_terms)?[...p.query_terms]:[];apiConditions=Array.isArray(p.query_conditions)?p.query_conditions.map(c=>({...c})):[];renderTokens('api');$('qRnm').value=p.rnm||'';$('qKkt').value=p.kkt_factory_number||'';$('qFn').value=p.fs_number||'';$('qInternal').value=p.internal_name||'';$('qRetail').value=p.retail_place||'';$('qAddress').value=p.address||'';$('qShift').value=p.shift_num||'';$('qRefresh').checked=!!p.refresh_kkt;$('qLoadNames').checked=!!p.load_kkt_names;$('qFullData').checked=!!p.load_fns_data;$('qApiParallelism').value=String(p.ya_api_parallelism||16);const types=new Set(p.document_types||[]);document.querySelectorAll('.apiDocType').forEach(x=>x.checked=types.has(x.value));const statuses=new Set(p.irkkt_statuses||[]);document.querySelectorAll('.apiStatus').forEach(x=>x.checked=statuses.has(x.value));updateApiSummary()}
-async function pollStatus(){try{const s=await fetch('/api/status',{cache:'no-store'}).then(r=>r.json());applyHistoryRevision(s.history_revision);if(s.running&&s.found>=100000&&!resultHidden)$('memoryWarning').style.display='block';const pct=s.total?Math.min(100,Math.round(s.done/s.total*100)):0;$('progressBar').style.width=pct+'%';$('statusText').textContent=`${s.stage}: ${s.done}/${s.total} • найдено ${s.found} • неудачных ${s.errors}`+(s.api_wait?` • ожидание ЯОФД ${Math.floor(s.api_wait.elapsed)}/${s.api_wait.timeout} с (${s.api_wait.endpoint.split('/').pop()})`:'')+(s.running&&s.api_transport?` • API: ${s.api_transport.active}/${s.api_transport.parallelism}`+(s.api_transport.busy_responses?' • лимит снижен после «поток занят»':''):'')+(s.message?' • '+s.message:'');return s}catch(e){return null}}
+async function fetchStatus(){
+  const revision=themeRevision;
+  const response=await fetch('/api/status',{cache:'no-store'});
+  if(!response.ok)throw new Error('Не удалось получить состояние запроса');
+  const status=await response.json();
+  applyHistoryRevision(status.history_revision);
+  if(!themeSaving&&revision===themeRevision)applyTheme(status.theme);
+  return status;
+}
+async function pollStatus(){try{const s=await fetchStatus();if(s.running&&s.found>=100000&&!resultHidden)$('memoryWarning').style.display='block';const pct=s.total?Math.min(100,Math.round(s.done/s.total*100)):0;$('progressBar').style.width=pct+'%';$('statusText').textContent=`${s.stage}: ${s.done}/${s.total} • найдено ${s.found} • неудачных ${s.errors}`+(s.api_wait?` • ожидание ЯОФД ${Math.floor(s.api_wait.elapsed)}/${s.api_wait.timeout} с (${s.api_wait.endpoint.split('/').pop()})`:'')+(s.running&&s.api_transport?` • API: ${s.api_transport.active}/${s.api_transport.parallelism}`+(s.api_transport.busy_responses?' • лимит снижен после «поток занят»':''):'')+(s.message?' • '+s.message:'');return s}catch(e){return null}}
+let batchProgressKey='',activeBatchId=null;
+function renderBatchProgress(batch,running=false){
+  const panel=$('batchProgress');
+  panel.hidden=!batch;
+  const key=JSON.stringify([batch,running]);
+  if(batchProgressKey===key)return;
+  batchProgressKey=key;
+  const previousId=activeBatchId;
+  activeBatchId=batch?.id||null;
+  if(!batch)return;
+  if(previousId!==activeBatchId){panel.open=true;$('batchActionError').hidden=true}
+  const stages=batch.stages,completed=stages.filter(s=>s.phase==='completed').length;
+  const active=stages.find(s=>s.phase==='running');
+  const skipped=stages.filter(s=>s.phase==='skipped').length;
+  const summary=`· готово ${completed} из ${stages.length}`+
+    (running&&active?` · загружается этап ${active.id}`:'')+(skipped?` · пропущено ${skipped}`:'');
+  if($('batchSummary').textContent!==summary)$('batchSummary').textContent=summary;
+  const focused=document.activeElement?.dataset.skipStage;
+  const labels={pending:'Ожидает',running:'Загружается',completed:'Готово',skipped:'Пропущен',failed:'Ошибка',cancelled:'Остановлен'};
+  const date=value=>value.split('-').reverse().join('.');
+  $('batchStages').innerHTML=stages.map(stage=>{
+    const phase=!running&&['pending','running'].includes(stage.phase)?'cancelled':stage.phase;
+    const period=`${date(stage.from)} — ${date(stage.to)}`;
+    return `<li class="batch-stage" data-phase="${phase}"><span>${stage.id}. ${esc(period)}</span><span class="batch-phase">${labels[phase]}</span>`+
+      (running&&phase==='pending'?`<button type="button" class="btn mini" data-skip-stage="${stage.id}" aria-label="Пропустить этап ${stage.id} (${esc(period)})">Пропустить</button>`:'')+'</li>';
+  }).join('');
+  if(focused)($('batchStages').querySelector(`[data-skip-stage="${Number(focused)}"]`)||panel.querySelector('summary')).focus({preventScroll:true});
+}
+let themeRevision=0,themeSaving=false,themeTimer;
+function applyTheme(theme){
+  if(theme!=='light'&&theme!=='dark')return;
+  const root=document.documentElement;
+  $('themeToggle').setAttribute('aria-checked',String(theme==='dark'));
+  if(root.dataset.theme===theme)return;
+  clearTimeout(themeTimer);
+  root.classList.add('theme-changing');
+  // Capture the current palette before changing the custom properties.
+  void getComputedStyle(document.body).backgroundColor;
+  root.dataset.theme=theme;
+  themeTimer=setTimeout(()=>root.classList.remove('theme-changing'),300);
+}
+applyTheme(document.documentElement.dataset.theme);
+$('themeToggle').addEventListener('click',async()=>{
+  const button=$('themeToggle'),previous=document.documentElement.dataset.theme;
+  const next=previous==='dark'?'light':'dark';
+  if(themeSaving)return;
+  themeRevision++;themeSaving=true;
+  applyTheme(next);
+  try{
+    const response=await fetch('/api/theme',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({theme:next})});
+    if(!response.ok)throw new Error('Не удалось сохранить тему');
+  }catch(error){applyTheme(previous);showCopyToast(error.message)}
+  finally{themeSaving=false}
+});
+$('batchStages').addEventListener('click',async event=>{
+  const button=event.target.closest('[data-skip-stage]');
+  if(!button||!activeBatchId)return;
+  const id=activeBatchId,error=$('batchActionError');
+  button.disabled=true;error.hidden=true;
+  try{
+    const response=await fetch(`/api/search/${id}/skip/${button.dataset.skipStage}`,{method:'POST'});
+    const data=await response.json();
+    if(!response.ok)throw new Error(data.detail||'Не удалось пропустить этап');
+    if(activeBatchId===id&&statusTimer)renderBatchProgress(data,true);
+  }catch(e){if(activeBatchId===id){error.textContent=e.message;error.hidden=false}}
+  finally{button.disabled=false}
+});
 async function watchSearch(resetLocalOnFinish=true,{resultEpoch=resultResetEpoch,filtersEpoch=filterResetEpoch,reveal=false}={}){
   if(statusTimer)clearInterval(statusTimer);setBusyUi(true);let finishing=false,polling=false;
   const tick=async()=>{
     if(finishing||polling)return;polling=true;
     try{
-      const s=await pollStatus();if(!s||s.running)return;
+      const s=await pollStatus();if(!s)return;
+      renderBatchProgress(s.batch||lastResponse?.batch,s.running&&!s.cancelled&&!!s.batch);
+      if(s.running&&(!s.batch||s.published_batch_id!==s.batch.id||s.store_id===lastResponse?.store_id||resultEpoch!==resultResetEpoch))return;
+      if(s.running){
+        const session=await fetchSession();
+        const data=session.result;
+        if(resultEpoch===resultResetEpoch&&data?.batch?.id===s.batch.id&&data.store_id!==lastResponse?.store_id){
+          const first=lastResponse?.batch?.id!==data.batch.id;
+          if(reveal)setResultHidden(false);
+          acceptResponse(data,first&&resetLocalOnFinish&&filtersEpoch===filterResetEpoch);
+        }
+        return;
+      }
       finishing=true;if(statusTimer){clearInterval(statusTimer);statusTimer=null}
       try{
         const session=await fetchSession();
         if(session.result&&resultEpoch===resultResetEpoch){
-          // Only a newly requested, completed search may reveal a hidden result.
-          if(reveal&&!s.error&&!s.cancelled&&s.stage==='Готово')setResultHidden(false);
-          acceptResponse(session.result,resetLocalOnFinish&&filtersEpoch===filterResetEpoch);
+          const batchResult=s.batch?.id&&session.result.batch?.id===s.batch.id;
+          const newStore=lastResponse?.store_id!==session.result.store_id;
+          if(reveal&&(batchResult||(!s.error&&!s.cancelled&&s.stage==='Готово')))setResultHidden(false);
+          if(newStore)acceptResponse(session.result,resetLocalOnFinish&&filtersEpoch===filterResetEpoch&&
+            (!batchResult||lastResponse?.batch?.id!==s.batch.id));
+          else if(lastResponse){
+            lastResponse=session.result;updateCompleteness(lastResponse);
+          }
         }
         if(s.error)showSearchError(s.message||s.error);
       }catch(e){console.error(e)}finally{setBusyUi(false);setTimeout(()=>{if(!$('searchBtn').disabled)$('statusbar').classList.remove('show')},1200)}
-    }finally{polling=false}
+    }catch(e){console.debug('Не удалось получить новый этап запроса',e)}finally{polling=false}
   };
   statusTimer=setInterval(tick,650);await tick();
 }
@@ -5611,7 +5950,8 @@ async function restoreSession(){
     const session=await fetchSession();
     if(session.result&&resultEpoch===resultResetEpoch)acceptResponse(session.result,filtersEpoch===filterResetEpoch);
     if(session.request&&filtersEpoch===filterResetEpoch)applyRequestToUi(session.request);
-    const s=session.status||{};if(s.error&&!s.running)showSearchError(s.message||s.error);if(s.running){$('statusText').textContent='Восстановлен активный запрос…';await watchSearch(true,{resultEpoch,filtersEpoch})}
+    const s=session.status||{};renderBatchProgress(s.batch||lastResponse?.batch,s.running&&!s.cancelled&&!!s.batch);
+    if(s.error&&!s.running)showSearchError(s.message||s.error);if(s.running){$('statusText').textContent='Восстановлен активный запрос…';await watchSearch(true,{resultEpoch,filtersEpoch})}
   }catch(e){console.error('Не удалось восстановить состояние',e)}
 }
 async function restoreLastResult(){
@@ -5642,7 +5982,10 @@ function failureExplanation(data){
 function updateCompleteness(data){
   const c=data.completeness||{},f=failureInfo(data),box=$('completeness'),retry=$('retryBtn'),catalogRetry=$('catalogRetryBtn'),details=$('failedDetailsBtn');
   box.className='completeness show';details.textContent=f.permissionOnly?'Почему нет доступа':'Что не проверено';
-  if(c.full_coverage){
+  if(data.batch&&c.all_planned_checks_complete&&c.registration_coverage_complete&&!c.full_coverage){
+    box.classList.add('warn');$('completeTitle').textContent='Загруженная часть периода доступна';
+    $('completeSub').textContent='Охват всего периода указан в списке этапов запроса.';
+  }else if(c.full_coverage){
     box.classList.add('ok');$('completeTitle').textContent='Все запланированные проверки выполнены';
     $('completeSub').textContent=`Успешно ${c.successful_queries}/${c.planned_queries}. Каталог получен полностью.`;
   }else if(c.all_planned_checks_complete&&!c.registration_coverage_complete){
@@ -5657,7 +6000,32 @@ function updateCompleteness(data){
   details.style.display=f.failed||f.catalog?'inline-block':'none';
   retry.title=f.permissionOnly?'Повторите после проверки или изменения прав в ЯОФД. Повтор сам по себе не предоставляет доступ.':'Повторить только неудачные проверки';
 }
-function acceptResponse(data,resetLocal=false){if(resultHidden)return;if(lastResponse?.store_id!==data.store_id)lastViewedDocument=null;lastResponse=data;totalRows=data.total_rows??data.rows?.length??0;allRows=[];filteredRows=[];filteredCount=0;filteredTypeCounts={};$('memoryWarning').style.display=data.large_selection?'block':'none';if(resetLocal){if(data.query_filters)applyRequestToUi(data.query_filters);resultTerms=[];resultConditions=[];renderTokens('result');$('rDateFrom').value=data.period?.from||$('dateFrom').value;$('rDateTo').value=data.period?.to||$('dateTo').value;$('rTimeFrom').value=$('timeFrom').value||'00:00';$('rTimeTo').value=$('timeTo').value||'23:59';['rRnm','rKkt','rFn','rFd','rFpd','rShift','rInternal','rRetail','rAddress','rStatus'].forEach(id=>$(id).value='');document.querySelectorAll('.resultDocType').forEach(x=>x.checked=true)}updateCompleteness(data);applyClientFilters();refreshQuickResult();openRequestedDetail()}
+function acceptResponse(data,resetLocal=false){
+  if(resultHidden)return;
+  const previous=lastResponse;
+  const appended=!!data.batch?.id&&data.batch.id===previous?.batch?.id;
+  if(previous?.store_id!==data.store_id){
+    lastViewedDocument=null;
+    if(appended&&currentDetailStoreId===previous.store_id){
+      currentDetailStoreId=data.store_id;
+      const link=$('openOriginalReceipt');
+      if(!link.hidden)link.href='/original?'+new URLSearchParams({store_id:data.store_id,row_id:currentDetailRow.row_id});
+    }
+  }
+  lastResponse=data;totalRows=data.total_rows??data.rows?.length??0;
+  if(!appended){allRows=[];filteredRows=[];filteredCount=0;filteredTypeCounts={}}
+  $('memoryWarning').style.display=data.large_selection?'block':'none';
+  if(resetLocal){
+    if(data.query_filters)applyRequestToUi(data.query_filters);
+    resultTerms=[];resultConditions=[];renderTokens('result');$('rDateFrom').value=data.period?.from||$('dateFrom').value;
+    $('rDateTo').value=data.period?.to||$('dateTo').value;$('rTimeFrom').value=$('timeFrom').value||'00:00';$('rTimeTo').value=$('timeTo').value||'23:59';
+    ['rRnm','rKkt','rFn','rFd','rFpd','rShift','rInternal','rRetail','rAddress','rStatus'].forEach(id=>$(id).value='');
+    document.querySelectorAll('.resultDocType').forEach(x=>x.checked=true);
+  }
+  updateCompleteness(data);
+  if(appended)loadLocalPage();else applyClientFilters();
+  refreshQuickResult(appended);openRequestedDetail();
+}
 function rowSearchValues(r){return[r.date,r.inserted_at,r.type,r.raw_type,r.kkm_internal_name,r.kkm_reg_id,r.kkm_factory_number,r.fs_number,r.fd,r.fpd,r.shift,r.amount,r.fns_flc_status,r.fns_status,r.fns_description,r.retail_place,r.address].map(lc)}
 function rowMatchesTerms(r){if(!resultTerms.length&&!resultConditions.length)return true;const values=rowSearchValues(r);return resultTerms.some(term=>values.some(v=>v.includes(lc(term))))||resultConditions.some(c=>typedConditionMatches(r[CONDITION_ROW_FIELDS[c.type]],c))}
 function resultPeriodBounds(){const d1=$('rDateFrom').value,d2=$('rDateTo').value,t1=$('rTimeFrom').value||'00:00',t2=$('rTimeTo').value||'23:59';return{from:d1?`${d1}T${t1}:00`:'',to:d2?`${d2}T${t2}:59`:''}}
@@ -5801,7 +6169,7 @@ async function loadFullDetail(){
   try{
     const response=await fetch('/api/document?'+params,{cache:'no-store',signal:controller.signal}),data=await response.json();
     if(!response.ok)throw new Error(data.detail||'Не удалось загрузить полный ответ');
-    if(generation!==detailLoadGeneration||storeId!==currentDetailStoreId)return;
+    if(generation!==detailLoadGeneration)return;
     const extraOpen=$('extraDetails').open,rawNode=document.querySelector('#detailsModal .raw-details:not(.extra-details)'),rawOpen=rawNode.open;
     renderDetails(data);$('extraDetails').open=extraOpen;rawNode.open=rawOpen;if(rawOpen)$('rawJson').textContent=currentRawText;
   }catch(error){if(error.name!=='AbortError'&&generation===detailLoadGeneration&&$('detailServiceNote'))$('detailServiceNote').textContent=error.message}
@@ -5811,8 +6179,9 @@ $('extraDetails').addEventListener('toggle',function(){if(this.open)loadFullDeta
 document.querySelector('#detailsModal .raw-details:not(.extra-details)').addEventListener('toggle',function(){if(this.open)loadFullDetail()});
 function renderDetails(r){
   currentRaw=r.raw_display||r.raw;currentRawText=r.raw_json||JSON.stringify(r.raw,null,2);currentDetailRow=r;currentDetailValues=[];
-  const color=TYPE_COLORS[r.document_key]||TYPE_COLORS.unknown;
-  const modal=$('detailsModal');modal.style.setProperty('--type-color',color);modal.style.setProperty('--type-tint',color+'12');
+  const modal=$('detailsModal');
+  modal.style.setProperty('--type-light',TYPE_COLORS[r.document_key]||TYPE_COLORS.unknown);
+  modal.style.setProperty('--type-dark',DARK_TYPE_COLORS[r.document_key]||DARK_TYPE_COLORS.unknown);
   $('detailTypeChip').textContent=r.type||TYPE_LABELS[r.document_key]||'Фискальный документ';
   const original=$('openOriginalReceipt');
   original.hidden=!currentDetailStoreId||r.row_id==null||!['ticket','receipt_correction','bso','bso_correction'].includes(r.document_key);
@@ -5961,6 +6330,7 @@ function resetLoadedResult(){
   $('failureList').innerHTML='';$('failureSummary').textContent='';
   $('completeness').className='completeness';$('completeTitle').textContent='';$('completeSub').textContent='';
   ['failedDetailsBtn','catalogRetryBtn','retryBtn'].forEach(id=>$(id).style.display='none');
+  if(!statusTimer)renderBatchProgress(null);
   render();updateStats();updateResultSummary();refreshQuickResult();
 }
 let historyRevision=null,historySyncRunning=false;
@@ -5975,11 +6345,11 @@ function applyHistoryRevision(revision){
   historyRevision=revision;
 }
 setInterval(async()=>{
-  if(historySyncRunning||statusTimer||!lastResponse||document.hidden)return;
+  if(historySyncRunning||statusTimer||document.hidden)return;
   historySyncRunning=true;
-  try{const response=await fetch('/api/status',{cache:'no-store'});if(response.ok)applyHistoryRevision((await response.json()).history_revision)}catch(e){console.debug('Синхронизация истории отложена',e)}finally{historySyncRunning=false}
+  try{await fetchStatus()}catch(e){console.debug('Синхронизация состояния отложена',e)}finally{historySyncRunning=false}
 },2000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&lastResponse)pollStatus()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollStatus()});
 function resetEverything(){if(!confirm('Сбросить фильтры и результат?'))return;resetAllFilters();resetLoadedResult()}
 function openCsvFilter(target){
   if(!['api','result','quick'].includes(target))return;
@@ -6081,8 +6451,11 @@ function setQuickMode(moveFocus=false){
     if(moveFocus)$('quickModeBtn').focus();
   }
 }
-function refreshQuickResult(){
-  if(isQuickMode()){syncQuickScope();loadQuickOperations(1)}
+function refreshQuickResult(appended=false){
+  if(isQuickMode()){
+    if(appended)quickScopeStore=lastResponse.store_id;else syncQuickScope();
+    loadQuickOperations(appended?quickPage:1,appended);
+  }
 }
 async function doQuickSearch(refreshCatalog=false){
   if(!$('quickSearchForm').reportValidity())return;
@@ -6106,11 +6479,11 @@ async function doQuickSearch(refreshCatalog=false){
     setBusyUi(false);$('statusbar').classList.remove('show');showSearchError(error.message);
   }
 }
-async function loadQuickOperations(page){
+async function loadQuickOperations(page,keepVisible=false){
   quickController?.abort();
   const store=lastResponse?.store_id;
   const status=$('quickResultMeta');
-  $('quickList').replaceChildren();$('quickPager').hidden=true;quickItems=[];
+  if(!keepVisible||!store){$('quickList').replaceChildren();$('quickPager').hidden=true;quickItems=[]}
   if(!store){
     status.textContent='Запросите отчёты по нужным кассам или периоду.';
     return;
@@ -6177,7 +6550,7 @@ function openQuickCard(operation){
   sections.push(...(r.kind==='close'?[quickReportBlock(r),fnBlock]:[fnBlock,quickReportBlock(r)]));
   if(r.kind!=='close'){
     const has=(pattern)=>reasons.some(reason=>pattern.test(reason));
-    const initial=r.kind==='registration',unclear=!reasons.length&&!replacement;
+    const initial=r.kind==='registration'&&!replacement,unclear=!reasons.length&&!replacement;
     const settings=[];
     if(initial||unclear||has(/адрес|реквизит/))settings.push(['Адрес расчётов',r.address],['Место расчётов',r.place]);
     if(initial||has(/Смена ОФД/))settings.push(['Оператор фискальных данных',r.ofd],['ИНН ОФД',r.ofd_inn]);
@@ -6194,14 +6567,14 @@ function openQuickCard(operation){
     }
   }
   for(const document of [close,r].filter(Boolean)){
-    const label=close?(document===close?' отчёта о закрытии':' отчёта об изменении'):'';
+    const label=close?(document===close?' отчёта о закрытии':r.kind==='registration'?' отчёта о регистрации':' отчёта об изменении'):'';
     sections.push('<details class="raw-details quick-raw" data-quick-raw="'+document.rid+
       '"><summary>Полный ответ API'+label+'</summary><div class="raw-content"><p role="status"></p>'+
       '<button type="button" class="btn mini" data-quick-copy-raw hidden>Копировать JSON</button><pre></pre></div></details>');
   }
   $('quickCardTitle').textContent=title;
   $('quickCardBody').innerHTML=sections.join('');
-  const store=lastResponse.store_id;
+  const {store_id:store,batch}=lastResponse;
   for(const details of $('quickCardBody').querySelectorAll('[data-quick-raw]')){
     details.addEventListener('toggle',async()=>{
       if(!details.open||details.dataset.loaded)return;
@@ -6209,7 +6582,8 @@ function openQuickCard(operation){
       const progress=details.querySelector('p');
       progress.textContent='Загрузка…';
       try{
-        const params=new URLSearchParams({store_id:store,row_id:details.dataset.quickRaw,enrich:'true'});
+        const currentStore=batch?.id&&lastResponse?.batch?.id===batch.id?lastResponse.store_id:store;
+        const params=new URLSearchParams({store_id:currentStore,row_id:details.dataset.quickRaw,enrich:'true'});
         const response=await fetch('/api/document?'+params,{cache:'no-store'});
         const data=await response.json();
         if(!response.ok)throw new Error('Не удалось получить ответ API. Откройте блок повторно.');
